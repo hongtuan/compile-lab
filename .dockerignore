@@ -40,3 +40,6 @@ docker-compose.yml
 # ── Docs ──────────────────────────────────────────────────────
 *.md
 LICENSE
+
+# Local user workspace — mounted as a volume at runtime, never baked in
+workspace

@@ -3,12 +3,16 @@
  *
  * Responsibilities:
  *   - Bootstrap Monaco Editor with per-language syntax highlighting.
+ *   - Tab management: every open file gets its own Monaco model, so undo
+ *     stacks and scroll positions stay independent.
+ *   - File mode: open a file saved in the workspace, edit it, save it back.
+ *   - Draft mode: the classic "type code in the editor and hit Run" flow,
+ *     which still runs in a throw-away temp directory.
  *   - Language selector: switches Monaco mode, boilerplate, filename, footer.
  *   - Example selector: language-filtered snippets.
- *   - POST to /api/compile with { sourceCode, language, stdin, strictWarnings }.
  *   - Render stdout / stderr results with stage badges.
- *   - Keyboard shortcut: Ctrl+Enter → Run, Ctrl+L → Clear.
- *   - Drag-to-resize panel splitter.
+ *   - Keyboard shortcuts: Ctrl+Enter → Run, Ctrl+S → Save, Ctrl+L → Clear.
+ *   - Drag-to-resize splitters (sidebar and editor/output).
  *   - Dark / Light theme toggle.
  *   - Stdin toggle panel.
  *   - Strict Warnings toggle (visible for C / C++ only).
@@ -19,7 +23,7 @@
 // ─── Language configuration ──────────────────────────────────────────────────
 // monacoId  : language identifier used by Monaco Editor
 // label     : display text in the footer
-// filename  : shown in the editor panel header
+// filename  : default file name used for drafts
 // tabSize   : sensible default per language convention
 const LANG_CONFIG = {
   java      : { monacoId: 'java',       label: 'Java 17',       filename: 'HelloWorld.java', tabSize: 4 },
@@ -28,6 +32,20 @@ const LANG_CONFIG = {
   cpp       : { monacoId: 'cpp',        label: 'C++ (g++)',      filename: 'program.cpp',     tabSize: 4 },
   javascript: { monacoId: 'javascript', label: 'JavaScript',     filename: 'program.js',      tabSize: 2 },
   typescript: { monacoId: 'typescript', label: 'TypeScript',     filename: 'program.ts',      tabSize: 2 },
+};
+
+/** File extension → language key, used when a workspace file is opened. */
+const EXT_TO_LANG = {
+  java      : 'java',
+  py        : 'python',
+  c         : 'c',
+  cpp       : 'cpp',
+  cc        : 'cpp',
+  cxx       : 'cpp',
+  js        : 'javascript',
+  mjs       : 'javascript',
+  cjs       : 'javascript',
+  ts        : 'typescript',
 };
 
 // ─── Code examples (keyed by example ID, include data-lang) ─────────────────
@@ -98,7 +116,7 @@ public class BubbleSort {
         return (n <= 1) ? 1 : n * factorial(n - 1);
     }
     public static void main(String[] args) {
-        for (int i = 0; i <= 12; i++)
+        for (int i = 1; i <= 10; i++)
             System.out.println(i + "! = " + factorial(i));
     }
 }`,
@@ -270,6 +288,7 @@ const $btnRun      = document.getElementById('btn-run');
 const $btnTheme    = document.getElementById('btn-theme');
 const $btnClear    = document.getElementById('btn-clear-output');
 const $btnCopy     = document.getElementById('btn-copy-code');
+const $btnSave     = document.getElementById('btn-save-code');
 const $btnStdin    = document.getElementById('btn-toggle-stdin');
 const $exampleSel  = document.getElementById('example-select');
 const $outputTerm  = document.getElementById('output-terminal');
@@ -281,6 +300,9 @@ const $footerStatus= document.getElementById('footer-status');
 const $editorPanel = document.getElementById('editor-panel');
 const $outputPanel = document.getElementById('output-panel');
 const $resizer     = document.getElementById('resizer');
+const $sidebar     = document.getElementById('file-sidebar');
+const $sidebarResizer = document.getElementById('sidebar-resizer');
+const $tabBar      = document.getElementById('tab-bar');
 const $editorFilename = document.getElementById('editor-filename');
 const $javaClassInput = document.getElementById('java-class-name');
 const $javaExt        = document.getElementById('java-ext');
@@ -295,19 +317,28 @@ let isDarkTheme     = true;
 let currentLanguage = 'java';
 
 /**
+ * Open tabs, keyed by an internal id.
+ *   draft:1         — an unsaved buffer
+ *   file:src/Main.java — a file that lives in the workspace
+ */
+const tabs = new Map();
+let activeTab  = null;
+let draftSeq    = 0;
+
+/**
  * Cache all example options on startup so we can filter them by rebuilding the <select>.
  * This is more robust than using `hidden` or `display: none` which some browsers ignore.
  */
 const ALL_EXAMPLE_OPTIONS = Array.from($exampleSel.querySelectorAll('option[data-lang]'));
 
 // ─── Monaco bootstrap ─────────────────────────────────────────────────────────
+
 require.config({
   paths: { vs: 'https://cdn.jsdelivr.net/npm/monaco-editor@0.47.0/min/vs' },
 });
 
 require(['vs/editor/editor.main'], () => {
   monacoEditor = monaco.editor.create(document.getElementById('monaco-editor'), {
-    value              : BOILERPLATES.java,
     language           : 'java',
     theme              : 'vs-dark',
     fontSize           : 14,
@@ -331,49 +362,228 @@ require(['vs/editor/editor.main'], () => {
   });
 
   monacoEditor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, runCode);
+  monacoEditor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS,  saveActive);
   monacoEditor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyL,  clearOutput);
+
+  // The editor starts on an unsaved Java buffer.
+  openDraft('java');
 });
 
-// ─── Language switching ───────────────────────────────────────────────────────
-function switchLanguage(lang) {
-  if (!LANG_CONFIG[lang]) return;
-  currentLanguage = lang;
+// ─── Tab management ──────────────────────────────────────────────────────────
 
-  const cfg = LANG_CONFIG[lang];
+/**
+ * Create an unsaved buffer (the classic "type and run" flow).
+ *
+ * @param {string} lang
+ * @param {string} [content]
+ * @returns {Object} the new tab
+ */
+function openDraft(lang, content = BOILERPLATES[lang]) {
+  if (!LANG_CONFIG[lang]) lang = 'java';
 
-  // Update Monaco language mode (doesn't reset content)
-  if (monacoEditor) {
-    monaco.editor.setModelLanguage(monacoEditor.getModel(), cfg.monacoId);
-    monacoEditor.updateOptions({ tabSize: cfg.tabSize });
-    monacoEditor.setValue(BOILERPLATES[lang]);
+  const model  = monaco.editor.createModel(content, LANG_CONFIG[lang].monacoId);
+  const tab    = { key: `draft:${++draftSeq}`, path: null, name: 'Untitled', language: lang, model, dirty: false };
+
+  tabs.set(tab.key, tab);
+  model.onDidChangeContent(() => { tab.dirty = true; renderTabs(); });
+
+  activateTab(tab);
+  return tab;
+}
+
+/**
+ * Open a file that lives in the workspace.
+ *
+ * @param {string} filePath  workspace-relative path
+ * @param {Object} [entry]   tree entry (used for the file name)
+ * @returns {Promise<Object|null>}
+ */
+async function openWorkspaceFile(filePath, entry) {
+  const existing = Array.from(tabs.values()).find((t) => t.path === filePath);
+  if (existing) { activateTab(existing); return existing; }
+
+  try {
+    const res  = await fetch(`/api/workspace/file?path=${encodeURIComponent(filePath)}`);
+    const body = await res.json();
+    if (!res.ok) throw new Error(body.error || 'Could not open the file.');
+
+    const lang  = languageForPath(filePath);
+    const model = monaco.editor.createModel(
+      body.content,
+      LANG_CONFIG[lang] ? LANG_CONFIG[lang].monacoId : 'plaintext'
+    );
+
+    const tab = {
+      key     : `file:${filePath}`,
+      path    : filePath,
+      name    : (entry && entry.name) || filePath.split('/').pop(),
+      language: lang,
+      model,
+      dirty   : false,
+    };
+
+    tabs.set(tab.key, tab);
+    model.onDidChangeContent(() => { tab.dirty = true; renderTabs(); });
+
+    activateTab(tab);
+    return tab;
+  } catch (err) {
+    renderOutput({ success: false, error: err.message, stage: 'server' });
+    return null;
+  }
+}
+
+/** Language of a workspace file, derived from its extension. */
+function languageForPath(filePath) {
+  const ext = (filePath.split('.').pop() || '').toLowerCase();
+  return EXT_TO_LANG[ext] || null;
+}
+
+/** Make a tab the visible one and sync every piece of chrome with it. */
+function activateTab(tab) {
+  if (!tab) return;
+
+  activeTab      = tab;
+  currentLanguage = tab.language;
+
+  if (monacoEditor && tab.model) {
+    monacoEditor.setModel(tab.model);
+    monacoEditor.updateOptions({ tabSize: LANG_CONFIG[tab.language]?.tabSize || 4 });
   }
 
-  // Update visible metadata
-  $editorFilename.textContent = cfg.filename;
-  $footerLangTxt.textContent  = cfg.label;
+  $langSel.value = tab.language;
 
-  if (lang === 'java') {
+  renderTabs();
+  updateEditorHeader();
+  updateFooterLanguage();
+  updateStrictToggle();
+  filterExamples(tab.language);
+}
+
+/** Close a tab and dispose its Monaco model. */
+function closeTab(tab) {
+  if (!tab) return;
+
+  const wasActive = tab === activeTab;
+  tabs.delete(tab.key);
+  tab.model?.dispose();
+
+  if (wasActive) {
+    const next = tabs.values().next().value;
+    if (next) activateTab(next);
+    else openDraft(currentLanguage || 'java');
+  } else {
+    renderTabs();
+  }
+}
+
+/** Re-render the tab bar. File names are inserted with textContent. */
+function renderTabs() {
+  if (!$tabBar) return;
+  $tabBar.innerHTML = '';
+
+  for (const tab of tabs.values()) {
+    const el = document.createElement('div');
+    el.className = 'tab' + (tab === activeTab ? ' tab--active' : '');
+    el.setAttribute('role', 'tab');
+    el.title = tab.path || 'Unsaved buffer';
+
+    const name = document.createElement('span');
+    name.className = 'tab__name';
+    name.textContent = tab.name;
+
+    const dot = document.createElement('span');
+    dot.className = 'tab__dot' + (tab.dirty ? ' tab__dot--dirty' : '');
+
+    const close = document.createElement('span');
+    close.className = 'tab__close';
+    close.textContent = '×';
+    close.title = 'Close';
+    close.addEventListener('click', (e) => { e.stopPropagation(); closeTab(tab); });
+
+    el.appendChild(name);
+    el.appendChild(dot);
+    el.appendChild(close);
+    el.addEventListener('click', () => activateTab(tab));
+
+    $tabBar.appendChild(el);
+  }
+}
+
+/** Sync the editor header (file path / Java class input) with the active tab. */
+function updateEditorHeader() {
+  const tab = activeTab;
+  if (!tab) return;
+
+  if (tab.path) {
+    // A saved file: show its path, the file name governs the Java class name.
+    $editorFilename.style.display = 'inline';
+    $editorFilename.textContent  = tab.path;
+    $javaClassInput.style.display = 'none';
+    $javaExt.style.display        = 'none';
+    return;
+  }
+
+  // A draft: fall back to the language defaults.
+  const cfg = LANG_CONFIG[tab.language] || LANG_CONFIG.java;
+
+  if (tab.language === 'java') {
     $editorFilename.style.display = 'none';
     $javaClassInput.style.display = 'inline-block';
     $javaExt.style.display        = 'inline-block';
     if (!$javaClassInput.value) $javaClassInput.value = 'HelloWorld';
   } else {
     $editorFilename.style.display = 'inline';
+    $editorFilename.textContent  = cfg.filename;
     $javaClassInput.style.display = 'none';
     $javaExt.style.display        = 'none';
   }
+}
 
-  // Show Strict Warnings toggle only for C and C++;
-  // reset it whenever switching away so state doesn't persist unexpectedly.
+/** Update the language shown in the footer status bar. */
+function updateFooterLanguage() {
+  const tab = activeTab;
+  if (!tab) return;
+  $footerLangTxt.textContent = (LANG_CONFIG[tab.language] || LANG_CONFIG.java).label;
+}
+
+/** Show the Strict Warnings toggle only for C and C++. */
+function updateStrictToggle() {
+  const tab = activeTab;
+  const lang = tab ? tab.language : currentLanguage;
   const isCC = lang === 'c' || lang === 'cpp';
+
   $strictLabel.style.display = isCC ? 'flex' : 'none';
   if (!isCC) {
     $strictToggle.checked = false;
     $strictToggle.setAttribute('aria-checked', 'false');
   }
+}
 
-  // Re-filter example options to show only relevant language
-  filterExamples(lang);
+// ─── Language switching ──────────────────────────────────────────────────────
+
+/**
+ * Handle a language selection.
+ *
+ * When a saved file is open the language is dictated by that file, so the
+ * selection opens a fresh draft instead of rewriting the file's buffer.
+ */
+function switchLanguage(lang) {
+  if (!LANG_CONFIG[lang]) return;
+
+  const tab = activeTab;
+  if (!tab || tab.path !== null) {
+    openDraft(lang);
+    return;
+  }
+
+  // Draft tab: swap in the boilerplate for the newly chosen language.
+  tab.language = lang;
+  monaco.editor.setModelLanguage(tab.model, LANG_CONFIG[lang].monacoId);
+  tab.model.setValue(BOILERPLATES[lang]);
+  tab.dirty = true;
+
+  activateTab(tab);
 
   // Clear stdin and output
   $stdinArea.value = '';
@@ -396,11 +606,81 @@ function filterExamples(lang) {
   $exampleSel.value = ''; // reset selection
 }
 
+// ─── Saving ──────────────────────────────────────────────────────────────────
+
+/**
+ * Save the active tab.
+ *
+ * A draft without a path asks for one first ("save as").
+ *
+ * @returns {Promise<boolean>} whether the file was saved
+ */
+async function saveActive() {
+  const tab = activeTab;
+  if (!tab || !monacoEditor) return false;
+
+  if (tab.path) return saveTab(tab, tab.path);
+
+  // Save as — ask for a path relative to the workspace root.
+  const dir      = Workspace.selectedDirectory();
+  const suggested = `${dir ? `${dir}/` : ''}${LANG_CONFIG[tab.language].filename}`;
+
+  const target = await Workspace.prompt({
+    title  : 'Save file as',
+    value  : suggested,
+    hint   : 'Path relative to the workspace root, e.g. src/Main.java',
+    okText : 'Save',
+  });
+  if (!target) return false;
+
+  return saveTab(tab, target);
+}
+
+/**
+ * Write a tab's content to the workspace.
+ *
+ * @param {Object} tab
+ * @param {string} target  workspace-relative path
+ * @returns {Promise<boolean>}
+ */
+async function saveTab(tab, target) {
+  try {
+    const res  = await fetch('/api/workspace/file', {
+      method : 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body   : JSON.stringify({ path: target, content: tab.model.getValue() }),
+    });
+    const body = await res.json();
+    if (!res.ok) throw new Error(body.error || 'Could not save the file.');
+
+    // A draft that has just been written becomes a real file tab.
+    if (!tab.path) {
+      tabs.delete(tab.key);
+      tab.key  = `file:${target}`;
+      tab.path = target;
+      tab.name = target.split('/').pop();
+      tabs.set(tab.key, tab);
+    }
+
+    tab.dirty = false;
+    renderTabs();
+    updateEditorHeader();
+    await Workspace.refresh();
+    setFooterMessage(`Saved ${target}`);
+    return true;
+  } catch (err) {
+    renderOutput({ success: false, error: err.message, stage: 'server' });
+    return false;
+  }
+}
+
 // ─── Run code ─────────────────────────────────────────────────────────────────
+
 async function runCode() {
   if (isRunning || !monacoEditor) return;
 
-  const sourceCode     = monacoEditor.getValue();
+  const tab            = activeTab;
+  const sourceCode     = tab ? tab.model.getValue() : monacoEditor.getValue();
   const stdin          = $stdinArea.value;
   const strictWarnings = $strictToggle.checked;
   const fileName       = $javaClassInput.value;
@@ -414,17 +694,35 @@ async function runCode() {
   showRunningState();
 
   try {
-    const response = await fetch('/api/compile', {
-      method : 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body   : JSON.stringify({
-        sourceCode,
-        language: currentLanguage,
-        stdin,
-        strictWarnings,
-        fileName,
-      }),
-    });
+    let response;
+
+    if (tab && tab.path) {
+      // File mode — save pending edits first, then compile the file in place
+      // so it can use the files that sit next to it.
+      if (tab.dirty) {
+        const saved = await saveTab(tab, tab.path);
+        if (!saved) { setRunning(false); return; }
+      }
+
+      response = await fetch('/api/compile-file', {
+        method : 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body   : JSON.stringify({ path: tab.path, stdin, strictWarnings }),
+      });
+    } else {
+      // Draft mode — compile in a throw-away temp directory (unchanged flow).
+      response = await fetch('/api/compile', {
+        method : 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body   : JSON.stringify({
+          sourceCode,
+          language: tab ? tab.language : currentLanguage,
+          stdin,
+          strictWarnings,
+          fileName,
+        }),
+      });
+    }
 
     if (!response.ok && response.status !== 200) {
       let body = {};
@@ -447,6 +745,7 @@ async function runCode() {
 }
 
 // ─── Render output ────────────────────────────────────────────────────────────
+
 function renderOutput(result) {
   const { success, output = '', error = '', stage = '', executionTime } = result;
   let html = '';
@@ -493,8 +792,9 @@ function clearOutput() {
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
+
 function escHtml(str) {
-  return str
+  return String(str)
     .replace(/&/g, '&amp;').replace(/</g, '&lt;')
     .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
@@ -503,6 +803,16 @@ function setRunning(state) {
   isRunning = state;
   $btnRun.disabled = state;
   $btnRun.classList.toggle('running', state);
+}
+
+/** Show a short-lived message in the footer. */
+function setFooterMessage(message) {
+  const el = document.getElementById('workspace-status');
+  if (el) {
+    el.textContent = message;
+    clearTimeout(setFooterMessage._timer);
+    setFooterMessage._timer = setTimeout(() => { el.textContent = ''; }, 3000);
+  }
 }
 
 function updateFooterStatus(success, stage) {
@@ -537,6 +847,8 @@ $btnTheme.addEventListener('click', () => {
 
 $btnClear.addEventListener('click', clearOutput);
 
+$btnSave.addEventListener('click', () => saveActive());
+
 $btnCopy.addEventListener('click', async () => {
   if (!monacoEditor) return;
   try {
@@ -565,16 +877,22 @@ $exampleSel.addEventListener('change', () => {
   const ex  = key && EXAMPLES[key];
   if (!ex || !monacoEditor) return;
 
-  // If the example belongs to a different language, switch first
-  if (ex.lang !== currentLanguage) {
-    $langSel.value = ex.lang;
-    switchLanguage(ex.lang);
+  // Examples always land in a draft buffer — never in a saved file.
+  const tab = (activeTab && !activeTab.path)
+    ? activeTab
+    : openDraft(ex.lang);
+
+  if (tab.language !== ex.lang) {
+    tab.language = ex.lang;
+    monaco.editor.setModelLanguage(tab.model, LANG_CONFIG[ex.lang].monacoId);
   }
 
-  monacoEditor.setValue(ex.code);
+  tab.model.setValue(ex.code);
+  tab.dirty = true;
+  activateTab(tab);
 
   // Auto-update Java filename input to match the public class name in the example
-  if (currentLanguage === 'java') {
+  if (tab.language === 'java') {
     const match = ex.code.match(/public\s+class\s+(\w+)/);
     if (match) $javaClassInput.value = match[1];
   }
@@ -589,6 +907,31 @@ $exampleSel.addEventListener('change', () => {
 
   $exampleSel.value = ''; // reset dropdown
   clearOutput();
+});
+
+// ─── Initialise the workspace file tree ───────────────────────────────────────
+Workspace.init({
+  onOpenFile: (path, entry) => openWorkspaceFile(path, entry),
+  onStatus   : (message) => setFooterMessage(message),
+
+  // A file was renamed or moved in the tree — follow it in the open tabs.
+  onRenamed: (from, to) => {
+    const tab = Array.from(tabs.values()).find((t) => t.path === from);
+    if (!tab) return;
+    tabs.delete(tab.key);
+    tab.key  = `file:${to}`;
+    tab.path = to;
+    tab.name = to.split('/').pop();
+    tabs.set(tab.key, tab);
+    renderTabs();
+    updateEditorHeader();
+  },
+
+  // A file was deleted in the tree — close its tab.
+  onDeleted: (path) => {
+    const tab = Array.from(tabs.values()).find((t) => t.path === path);
+    if (tab) closeTab(tab);
+  },
 });
 
 // ─── Initialise example filter for the default language ──────────────────────
@@ -629,6 +972,38 @@ filterExamples('java');
       document.body.style.userSelect = '';
       if (monacoEditor) monacoEditor.layout();
     }
+  });
+})();
+
+// ─── Drag-to-resize the file sidebar ──────────────────────────────────────────
+(function initSidebarResizer() {
+  if (!$sidebar || !$sidebarResizer) return;
+
+  let dragging = false;
+  let startX, startW;
+
+  $sidebarResizer.addEventListener('mousedown', (e) => {
+    dragging = true;
+    startX = e.clientX;
+    startW = $sidebar.offsetWidth;
+    $sidebarResizer.classList.add('dragging');
+    document.body.style.cursor    = 'col-resize';
+    document.body.style.userSelect = 'none';
+    e.preventDefault();
+  });
+
+  document.addEventListener('mousemove', (e) => {
+    if (!dragging) return;
+    const width = Math.min(Math.max(startW + (e.clientX - startX), 160), 520);
+    $sidebar.style.flex = `0 0 ${width}px`;
+  });
+
+  document.addEventListener('mouseup', () => {
+    if (!dragging) return;
+    dragging = false;
+    $sidebarResizer.classList.remove('dragging');
+    document.body.style.cursor    = '';
+    document.body.style.userSelect = '';
   });
 })();
 

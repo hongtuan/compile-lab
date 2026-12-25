@@ -62,13 +62,17 @@ COPY backend/src               ./backend/src
 COPY frontend                  ./frontend
 
 # ── Ownership → non-root user ─────────────────────────────────────────────────
-RUN chown -R appuser:appgroup /app
+# The workspace directory holds the users' saved source files. It is created
+# here so the container can run without a bind mount as well; in production it
+# is normally replaced by a volume (see docker-compose.yml).
+RUN mkdir -p /app/workspace && chown -R appuser:appgroup /app
 
 USER appuser
 
 # ── Runtime environment ────────────────────────────────────────────────────────
 ENV NODE_ENV=production \
-    PORT=3000
+    PORT=3000 \
+    WORKSPACE_DIR=/app/workspace
 
 EXPOSE 3000
 

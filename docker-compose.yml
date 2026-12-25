@@ -8,7 +8,8 @@
 #   • no-new-privileges: prevents sudo / setuid escalation
 #   • Capability drop: removes all Linux capabilities
 #   • tmpfs for /tmp: all temp source/binary files live in RAM only
-#   • Read-only root filesystem (app writes only to /tmp via tmpfs)
+#   • Read-only root filesystem (app writes to /tmp via tmpfs and to the
+#     /app/workspace volume, which stays writable under a read-only rootfs)
 #   • Isolated network: only port 3000 exposed to the host
 #   • Resource limits (CPU + RAM) prevent runaway user processes
 #
@@ -60,11 +61,19 @@ services:
     ports:
       - "3000:3000"
 
+    # ── Workspace volume ──────────────────────────────────────────────────
+    # The user's saved program files live in this directory. Mapping it to a
+    # host folder keeps the code across container rebuilds. The volume stays
+    # writable even though the root filesystem is read-only.
+    volumes:
+      - ./workspace:/app/workspace
+
     # ── Environment ────────────────────────────────────────────────────────
     environment:
       NODE_ENV   : production
       PORT       : "3000"
       CORS_ORIGIN: "*"
+      WORKSPACE_DIR: "/app/workspace"
 
     # ── Resource limits ────────────────────────────────────────────────────
     deploy:

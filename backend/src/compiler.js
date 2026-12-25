@@ -11,6 +11,23 @@
  *   javascript → node program.js               (interpreted; no compile step)
  *   typescript → tsc --strict … program.ts → node program.js
  *
+ * ─── One pipeline, two entry points ───────────────────────────────────────────
+ * Every language runs through the SAME `runPipeline()` implementation. The
+ * pipeline is parameterised by two directories:
+ *
+ *   workDir — the working directory of the child processes.
+ *             • scratch mode: the temp dir (source + artifacts together)
+ *             • file mode  : the directory the saved file lives in, so the
+ *                             program can `import` / `#include` its neighbours
+ *   outDir  — where compile artifacts are written.
+ *             • scratch mode: the temp dir
+ *             • file mode  : a throw-away temp dir, so the user's workspace
+ *                             never collects .class files or binaries
+ *
+ *   compileAndRun(sourceCode, ...)   → scratch mode (unchanged legacy flow)
+ *   compileAndRunFile(absPath, ...)  → file mode (runs a file saved in the
+ *                                      workspace, in place)
+ *
  * Security notes:
  *   - spawn() with shell:false prevents shell injection on all paths.
  *   - JVM flags: -Xmx256m limits heap; -Xss512k limits stack depth.
@@ -43,7 +60,28 @@ console.log(`[Compiler] Initialized. Using temp directory: ${TEMP_ROOT}`);
 
 const SUPPORTED_LANGUAGES = ['java', 'python', 'c', 'cpp', 'javascript', 'typescript'];
 
+/**
+ * File extension → language, used by the "run a saved file" flow.
+ * The first extension of a multi-part name wins (e.g. `.cpp` before `.c`).
+ */
+const LANGUAGE_BY_EXT = {
+  java      : 'java',
+  py        : 'python',
+  c         : 'c',
+  cpp       : 'cpp',
+  cc        : 'cpp',
+  cxx       : 'cpp',
+  'c++'     : 'cpp',
+  js        : 'javascript',
+  mjs       : 'javascript',
+  cjs       : 'javascript',
+  ts        : 'typescript',
+};
+
 // ── Result cache (LRU with 60-second TTL) ─────────────────────────────────────
+// NOTE: the cache is only used by the scratch-mode flow. File mode never
+// caches, because a saved program's output can depend on sibling files in
+// its directory that change without the source file itself changing.
 const CACHE_MAX_SIZE = 50;      // Maximum 50 cached results
 const CACHE_TTL_MS   = 60_000;  // 60-second time-to-live
 
@@ -134,7 +172,7 @@ function getCacheKey(language, sourceCode, stdin, strictWarnings) {
 
 /**
  * Retrieve cached result if available and not expired.
- * Updates LRU position on cache hit (moves to end of Map).
+ * Updates LRU position on cache hit (moves to the end of Map).
  */
 function getCachedResult(key) {
   const entry = resultCache.get(key);
@@ -173,21 +211,34 @@ function setCachedResult(key, result) {
 // ── Path sanitizer ────────────────────────────────────────────────────────────
 
 /**
- * Strip the UUID temp-dir prefix from compiler error messages so users see
- * clean paths like `program.c:4: error: ...` instead of filesystem paths.
+ * Strip filesystem path prefixes from compiler/runtime messages so users see
+ * clean paths like `program.c:4: error: ...` (scratch mode) or
+ * `src/Main.java:4: error: ...` (file mode) instead of absolute paths.
+ *
  * Caches the compiled RegExp for performance; evicts after use.
+ *
+ * @param {string} text
+ * @param {string|string[]} dirs  one or more directory prefixes to strip
  */
-function sanitizePaths(text, tempDir) {
-  let regex = regexCache.get(tempDir);
-  if (!regex) {
-    const escaped = tempDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    regex = new RegExp(escaped + path.sep + '?', 'g');
-    regexCache.set(tempDir, regex);
+function sanitizePaths(text, dirs) {
+  const list = Array.isArray(dirs) ? dirs : [dirs];
+  let result = text;
+
+  for (const dir of list) {
+    if (!dir) continue;
+
+    let regex = regexCache.get(dir);
+    if (!regex) {
+      const escaped = dir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      regex = new RegExp(escaped + path.sep + '?', 'g');
+      regexCache.set(dir, regex);
+    }
+    result = result.replace(regex, '');
+    // Evict after use since tempDirs are UUID-based and never reused
+    regexCache.delete(dir);
   }
-  const result = text.replace(regex, '').trim();
-  // Evict after use since tempDirs are UUID-based and never reused
-  regexCache.delete(tempDir);
-  return result;
+
+  return result.trim();
 }
 
 // ── Java-specific helper ──────────────────────────────────────────────────────
@@ -215,21 +266,45 @@ function extractClassName(source) {
   return null;
 }
 
-// ── Language runners ──────────────────────────────────────────────────────────
+/**
+ * Detect the language of a file from its extension.
+ *
+ * @param {string} filePath
+ * @returns {string|null} one of SUPPORTED_LANGUAGES, or null when unknown
+ */
+function detectLanguage(filePath) {
+  const ext = path.extname(filePath).replace(/^\./, '').toLowerCase();
+  return LANGUAGE_BY_EXT[ext] || null;
+}
 
-async function runJava(source, stdin, tempDir, className) {
-  const javaFile = path.join(tempDir, `${className}.java`);
-  await fs.promises.writeFile(javaFile, source, 'utf8');
+// ── Language runners ──────────────────────────────────────────────────────────
+// Every runner receives the same context object so the six languages share a
+// single, uniform pipeline:
+//
+//   sourceFile      absolute path of the source file (already on disk)
+//   workDir         cwd for the child processes
+//   outDir          directory that receives compile artifacts
+//   className       Java entry-point class (null for other languages)
+//   stdin           data piped to the program's stdin
+//   strictWarnings  C / C++ only — adds -Wall to the compiler flags
+//   sourcePath      javac -sourcepath (file mode only — lets Java pick up
+//                   sibling classes from the same directory)
+
+async function runJava(ctx) {
+  const { sourceFile, workDir, outDir, className, stdin, sourcePath } = ctx;
 
   // ── Compile ────────────────────────────────────────────────────────────────
+  const javacArgs = [
+    '-J-XX:TieredStopAtLevel=1',
+    '-J-Xshare:on',
+  ];
+  if (sourcePath) javacArgs.push('-sourcepath', sourcePath);
+  javacArgs.push('-d', outDir, sourceFile);
+
   let compileResult;
   try {
-    compileResult = await spawnAsync('javac', [
-      '-J-XX:TieredStopAtLevel=1',
-      '-J-Xshare:on',
-      javaFile
-    ], {
-      cwd      : tempDir,
+    compileResult = await spawnAsync('javac', javacArgs, {
+      cwd      : workDir,
       timeoutMs: COMPILE_TIMEOUT_MS,
     });
   } catch (err) {
@@ -243,7 +318,7 @@ async function runJava(source, stdin, tempDir, className) {
     return {
       success: false,
       output : '',
-      error  : sanitizePaths(compileResult.stderr, tempDir),
+      error  : sanitizePaths(compileResult.stderr, [outDir, workDir]),
       stage  : 'compilation',
     };
   }
@@ -254,7 +329,7 @@ async function runJava(source, stdin, tempDir, className) {
     runResult = await spawnAsync(
       'java',
       [
-        '-cp', tempDir,
+        '-cp', outDir,
         '-Xmx256m',
         '-Xss512k',
         '-XX:TieredStopAtLevel=1',
@@ -263,7 +338,7 @@ async function runJava(source, stdin, tempDir, className) {
         '-XX:CICompilerCount=2',
         className
       ],
-      { cwd: tempDir, timeoutMs: RUN_TIMEOUT_MS, stdinData: stdin }
+      { cwd: workDir, timeoutMs: RUN_TIMEOUT_MS, stdinData: stdin }
     );
   } catch (err) {
     if (err.type === 'TIMEOUT') {
@@ -275,21 +350,20 @@ async function runJava(source, stdin, tempDir, className) {
   return {
     success: runResult.code === 0,
     output : runResult.stdout,
-    error  : runResult.stderr,
+    error  : sanitizePaths(runResult.stderr, [outDir, workDir]),
     stage  : 'execution',
   };
 }
 
-async function runPython(source, stdin, tempDir) {
-  const sourceFile = path.join(tempDir, 'program.py');
-  await fs.promises.writeFile(sourceFile, source, 'utf8');
+async function runPython(ctx) {
+  const { sourceFile, workDir, stdin } = ctx;
 
   // Python is interpreted — no separate compile phase.
   // Syntax errors surface as non-zero exit + stderr during execution.
   let result;
   try {
     result = await spawnAsync('python3', [sourceFile], {
-      cwd      : tempDir,
+      cwd      : workDir,
       timeoutMs: RUN_TIMEOUT_MS,
       stdinData: stdin,
     });
@@ -303,20 +377,19 @@ async function runPython(source, stdin, tempDir) {
   return {
     success: result.code === 0,
     output : result.stdout,
-    error  : sanitizePaths(result.stderr, tempDir),
+    error  : sanitizePaths(result.stderr, [workDir]),
     stage  : 'execution',
   };
 }
 
-async function runJavaScript(source, stdin, tempDir) {
-  const sourceFile = path.join(tempDir, 'program.js');
-  await fs.promises.writeFile(sourceFile, source, 'utf8');
+async function runJavaScript(ctx) {
+  const { sourceFile, workDir, stdin } = ctx;
 
   // JavaScript is interpreted by Node — syntax errors surface at execution time.
   let result;
   try {
     result = await spawnAsync('node', [sourceFile], {
-      cwd      : tempDir,
+      cwd      : workDir,
       timeoutMs: RUN_TIMEOUT_MS,
       stdinData: stdin,
     });
@@ -330,21 +403,21 @@ async function runJavaScript(source, stdin, tempDir) {
   return {
     success: result.code === 0,
     output : result.stdout,
-    error  : sanitizePaths(result.stderr, tempDir),
+    error  : sanitizePaths(result.stderr, [workDir]),
     stage  : 'execution',
   };
 }
 
-async function runTypeScript(source, stdin, tempDir) {
-  const sourceFile = path.join(tempDir, 'program.ts');
-  await fs.promises.writeFile(sourceFile, source, 'utf8');
+async function runTypeScript(ctx) {
+  const { sourceFile, workDir, outDir, stdin } = ctx;
 
   // ── Compile with tsc ───────────────────────────────────────────────────────
   // --strict         : enables all strict type-checks (noImplicitAny etc.)
   // --noEmit false   : force JS emission even if a tsconfig sets noEmit:true
   // --target ES2020  : modern JS output compatible with Node 20
   // --module commonjs: Node.js CommonJS module format
-  // --outDir tempDir : output program.js alongside the source
+  // --outDir outDir  : JS output goes to the artifact directory, never next to
+  //                    the user's source file
   let compileResult;
   try {
     compileResult = await spawnAsync(
@@ -354,10 +427,10 @@ async function runTypeScript(source, stdin, tempDir) {
         '--target', 'ES2020',
         '--module', 'Node16',
         '--moduleResolution', 'Node16',
-        '--outDir', tempDir,
+        '--outDir', outDir,
         sourceFile,
       ],
-      { cwd: tempDir, timeoutMs: COMPILE_TIMEOUT_MS }
+      { cwd: workDir, timeoutMs: COMPILE_TIMEOUT_MS }
     );
   } catch (err) {
     if (err.type === 'TIMEOUT') {
@@ -372,17 +445,18 @@ async function runTypeScript(source, stdin, tempDir) {
     return {
       success: false,
       output : '',
-      error  : sanitizePaths(rawErr, tempDir),
+      error  : sanitizePaths(rawErr, [outDir, workDir]),
       stage  : 'compilation',
     };
   }
 
   // ── Execute compiled JS ────────────────────────────────────────────────────
-  const outputJs = path.join(tempDir, 'program.js');
+  // tsc names the emitted file after the source file's base name.
+  const outputJs = path.join(outDir, path.basename(sourceFile).replace(/\.ts$/, '') + '.js');
   let runResult;
   try {
     runResult = await spawnAsync('node', [outputJs], {
-      cwd      : tempDir,
+      cwd      : workDir,
       timeoutMs: RUN_TIMEOUT_MS,
       stdinData: stdin,
     });
@@ -396,7 +470,7 @@ async function runTypeScript(source, stdin, tempDir) {
   return {
     success: runResult.code === 0,
     output : runResult.stdout,
-    error  : sanitizePaths(runResult.stderr, tempDir),
+    error  : sanitizePaths(runResult.stderr, [outDir, workDir]),
     stage  : 'execution',
   };
 }
@@ -404,14 +478,14 @@ async function runTypeScript(source, stdin, tempDir) {
 /**
  * Factory that creates a runner for compile-then-execute languages (C, C++).
  *
- * @param {{ ext: string, compiler: string, extraFlags?: string[] }} options
- * @returns {(source: string, stdin: string, tempDir: string, strictWarnings?: boolean) => Promise}
+ * @param {{ compiler: string, extraFlags?: string[] }} options
+ * @returns {(ctx: Object) => Promise}
  */
-function makeCompiledRunner({ ext, compiler, extraFlags = [] }) {
-  return async function runCompiled(source, stdin, tempDir, strictWarnings = false) {
-    const sourceFile = path.join(tempDir, `program${ext}`);
-    const outputBin  = path.join(tempDir, 'program');
-    await fs.promises.writeFile(sourceFile, source, 'utf8');
+function makeCompiledRunner({ compiler, extraFlags = [] }) {
+  return async function runCompiled(ctx) {
+    const { sourceFile, workDir, outDir, stdin, strictWarnings = false } = ctx;
+
+    const outputBin = path.join(outDir, 'program');
 
     // When showWarnings is requested, append -Wall so the compiler surfaces
     // all common warnings. -Werror is intentionally NOT added — warnings do
@@ -425,8 +499,8 @@ function makeCompiledRunner({ ext, compiler, extraFlags = [] }) {
     try {
       compileResult = await spawnAsync(
         compiler,
-        [sourceFile, '-o', outputBin, ...compileFlags],
-        { cwd: tempDir, timeoutMs: COMPILE_TIMEOUT_MS }
+        [sourceFile, '-o', outputBin, '-I', workDir, ...compileFlags],
+        { cwd: workDir, timeoutMs: COMPILE_TIMEOUT_MS }
       );
     } catch (err) {
       if (err.type === 'TIMEOUT') {
@@ -440,7 +514,7 @@ function makeCompiledRunner({ ext, compiler, extraFlags = [] }) {
       return {
         success: false,
         output : '',
-        error  : sanitizePaths(compileResult.stderr, tempDir),
+        error  : sanitizePaths(compileResult.stderr, [outDir, workDir]),
         stage  : 'compilation',
       };
     }
@@ -448,14 +522,14 @@ function makeCompiledRunner({ ext, compiler, extraFlags = [] }) {
     // Capture any warnings emitted during successful compilation so they are
     // shown to the user alongside the program's output.
     const compileWarnings = compileResult.stderr.trim()
-      ? sanitizePaths(compileResult.stderr, tempDir)
+      ? sanitizePaths(compileResult.stderr, [outDir, workDir])
       : '';
 
     // ── Execute ──────────────────────────────────────────────────────────────
     let runResult;
     try {
       runResult = await spawnAsync(outputBin, [], {
-        cwd      : tempDir,
+        cwd      : workDir,
         timeoutMs: RUN_TIMEOUT_MS,
         stdinData: stdin,
       });
@@ -466,7 +540,7 @@ function makeCompiledRunner({ ext, compiler, extraFlags = [] }) {
       throw err;
     }
 
-    const runtimeErr    = sanitizePaths(runResult.stderr, tempDir);
+    const runtimeErr    = sanitizePaths(runResult.stderr, [outDir, workDir]);
     const combinedError = [compileWarnings, runtimeErr].filter(Boolean).join('\n');
 
     return {
@@ -479,18 +553,47 @@ function makeCompiledRunner({ ext, compiler, extraFlags = [] }) {
 }
 
 // Pre-built runners for C and C++
-const runC   = makeCompiledRunner({ ext: '.c',   compiler: 'gcc', extraFlags: ['-lm'] });
-const runCpp = makeCompiledRunner({ ext: '.cpp',  compiler: 'g++'                      });
+const runC   = makeCompiledRunner({ compiler: 'gcc', extraFlags: ['-lm'] });
+const runCpp = makeCompiledRunner({ compiler: 'g++' });
+
+// ── The shared pipeline ───────────────────────────────────────────────────────
+
+/**
+ * Compile (if applicable) and run one source file.
+ *
+ * @param {object} ctx
+ * @returns {Promise<{ success, output, error, stage }>}
+ */
+async function runPipeline(ctx) {
+  switch (ctx.language) {
+    case 'java'      : return runJava(ctx);
+    case 'python'    : return runPython(ctx);
+    case 'javascript': return runJavaScript(ctx);
+    case 'typescript': return runTypeScript(ctx);
+    case 'c'         : return runC(ctx);
+    case 'cpp'       : return runCpp(ctx);
+    default:
+      return {
+        success: false,
+        output : '',
+        error  : `Unsupported language: "${ctx.language}". Supported: ${SUPPORTED_LANGUAGES.join(', ')}.`,
+        stage  : 'validation',
+      };
+  }
+}
 
 // ── Public API ────────────────────────────────────────────────────────────────
 
 /**
  * Compile (if applicable) and run source code for the given language.
  *
+ * Scratch mode: the source is written into a throw-away temp directory and
+ * deleted afterwards — nothing persists on disk.
+ *
  * @param {string} sourceCode
  * @param {string} [stdin='']        - Data piped to the program's stdin.
  * @param {string} [language='java'] - One of SUPPORTED_LANGUAGES.
- * @param {{ strictWarnings?: boolean }} [options={}]
+ * @param {{ strictWarnings?: boolean, fileName?: string }} [options={}]
  *   strictWarnings: when true AND language is 'c' or 'cpp', appends
  *   -Wall to the compiler flags so warnings are surfaced to the user.
  *   The binary is still built and run; warning text is forwarded in the
@@ -531,6 +634,8 @@ async function compileAndRun(sourceCode, stdin = '', language = 'java', options 
 
   // ── 3. Java-specific: Determine filename/class name ────────────────────────
   let className = null;
+  let sourceFileName;
+
   if (language === 'java') {
     // Priority 1: User-provided filename (if any)
     if (options.fileName && options.fileName.trim()) {
@@ -562,6 +667,16 @@ async function compileAndRun(sourceCode, stdin = '', language = 'java', options 
     if (!className) {
       className = 'Main';
     }
+
+    sourceFileName = `${className}.java`;
+  } else {
+    sourceFileName = {
+      python    : 'program.py',
+      javascript: 'program.js',
+      typescript: 'program.ts',
+      c         : 'program.c',
+      cpp       : 'program.cpp',
+    }[language];
   }
 
   // ── 4. Isolated temp directory ─────────────────────────────────────────────
@@ -569,22 +684,19 @@ async function compileAndRun(sourceCode, stdin = '', language = 'java', options 
   await fs.promises.mkdir(tempDir, { recursive: true });
 
   try {
-    let result;
-    switch (language) {
-      case 'java'      : result = await runJava(trimmed, stdin, tempDir, className); break;
-      case 'python'    : result = await runPython(trimmed, stdin, tempDir); break;
-      case 'javascript': result = await runJavaScript(trimmed, stdin, tempDir); break;
-      case 'typescript': result = await runTypeScript(trimmed, stdin, tempDir); break;
-      case 'c'         : result = await runC(trimmed, stdin, tempDir, strictWarnings); break;
-      case 'cpp'       : result = await runCpp(trimmed, stdin, tempDir, strictWarnings); break;
-      default:
-        result = {
-          success: false,
-          output : '',
-          error  : `Unsupported language: "${language}". Supported: ${SUPPORTED_LANGUAGES.join(', ')}.`,
-          stage  : 'validation',
-        };
-    }
+    const sourceFile = path.join(tempDir, sourceFileName);
+    await fs.promises.writeFile(sourceFile, trimmed, 'utf8');
+
+    const result = await runPipeline({
+      language,
+      sourceFile,
+      workDir       : tempDir,   // scratch mode: source and artifacts together
+      outDir        : tempDir,
+      className,
+      stdin,
+      strictWarnings,
+      sourcePath    : null,      // scratch mode has no sibling sources
+    });
 
     // Cache the result (without _tempDir)
     setCachedResult(cacheKey, result);
@@ -598,4 +710,101 @@ async function compileAndRun(sourceCode, stdin = '', language = 'java', options 
   }
 }
 
-module.exports = { compileAndRun, extractClassName, SUPPORTED_LANGUAGES };
+/**
+ * Compile and run a file that already exists on disk (file mode).
+ *
+ * The file is compiled *in place*: the working directory is the directory the
+ * file lives in, so the program can import / include neighbouring sources.
+ * Compile artifacts are still written to a throw-away temp directory, so the
+ * user's workspace stays free of .class files and binaries.
+ *
+ * @param {string} absPath            absolute path of the source file
+ * @param {{ stdin?: string, strictWarnings?: boolean }} [options={}]
+ * @returns {Promise<{
+ *   success : boolean,
+ *   output  : string,
+ *   error   : string,
+ *   stage   : 'validation' | 'compilation' | 'execution' | 'timeout',
+ *   _tempDir: string
+ * }>}
+ */
+async function compileAndRunFile(absPath, options = {}) {
+  const { stdin = '', strictWarnings = false } = options;
+
+  // ── 1. Read the file ───────────────────────────────────────────────────────
+  let source;
+  try {
+    source = await fs.promises.readFile(absPath, 'utf8');
+  } catch (err) {
+    if (err.code === 'ENOENT') {
+      return { success: false, output: '', error: 'File not found.', stage: 'validation', _tempDir: null };
+    }
+    return { success: false, output: '', error: 'Could not read the file.', stage: 'validation', _tempDir: null };
+  }
+
+  if (!source.trim()) {
+    return { success: false, output: '', error: 'Source code is empty.', stage: 'validation', _tempDir: null };
+  }
+
+  // ── 2. Determine the language from the file extension ──────────────────────
+  const language = detectLanguage(absPath);
+  if (!language) {
+    return {
+      success: false,
+      output : '',
+      error  : `Unsupported file type "${path.extname(absPath) || 'unknown'}". Supported: ${SUPPORTED_LANGUAGES.join(', ')}.`,
+      stage  : 'validation',
+      _tempDir: null,
+    };
+  }
+
+  // ── 3. Java entry-point class ──────────────────────────────────────────────
+  // Java requires the public class name to match the file name. Prefer the
+  // class declared in the source, fall back to the file's base name.
+  let className = null;
+  if (language === 'java') {
+    className = extractClassName(source)
+      || path.basename(absPath, '.java');
+    if (!/^[A-Za-z_$][A-Za-z\d_$]*$/.test(className)) {
+      return {
+        success: false,
+        output : '',
+        error  : 'Invalid Class Name. usage: letters, numbers, _, $',
+        stage  : 'validation',
+        _tempDir: null,
+      };
+    }
+  }
+
+  // ── 4. Artifact directory ──────────────────────────────────────────────────
+  const workDir = path.dirname(absPath);
+  const tempDir = path.join(TEMP_ROOT, `compiler_${language}_${uuidv4()}`);
+  await fs.promises.mkdir(tempDir, { recursive: true });
+
+  try {
+    const result = await runPipeline({
+      language,
+      sourceFile    : absPath,
+      workDir,
+      outDir        : tempDir,
+      className,
+      stdin,
+      strictWarnings,
+      sourcePath    : language === 'java' ? workDir : null,
+    });
+
+    // File mode is never cached — sibling files may change the output.
+    return { ...result, _tempDir: tempDir };
+  } catch (err) {
+    await fs.promises.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+    throw err;
+  }
+}
+
+module.exports = {
+  compileAndRun,
+  compileAndRunFile,
+  extractClassName,
+  detectLanguage,
+  SUPPORTED_LANGUAGES,
+};

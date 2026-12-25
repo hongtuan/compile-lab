@@ -12,13 +12,17 @@
 
 - **6 Languages** — Java 17, Python 3, C (GCC), C++ (G++), JavaScript (Node.js 20), TypeScript (tsc)
 - **Monaco Editor** — VS Code's editor engine with full syntax highlighting per language
+- **Persistent workspace** — save your programs to a mounted `workspace/` volume and reopen them later; nested folders keep multi-file projects organised
+- **File tree** — browse, create, rename/move, delete, download and upload files without leaving the browser
+- **Multi-file projects** — a saved file is compiled *in place*, so it can import / include the files next to it
+- **Multi-tab editing** — every open file gets its own editor tab with an unsaved-changes marker
 - **stdin Support** — pipe custom input to your programs
 - **Split-panel UI** — resizable editor and output panels
 - **Dark / Light theme** — toggle between themes
 - **Show Warnings toggle** — for C/C++: enables `-Wall` so compiler warnings are surfaced to the user; the program still compiles and runs (opt-in)
 - **Stage-aware output** — badges for Compile Error, Runtime Error, Timeout, and Success
 - **Execution timing** — see how long your program ran
-- **Keyboard shortcuts** — `Ctrl+Enter` to run, `Ctrl+L` to clear output
+- **Keyboard shortcuts** — `Ctrl+Enter` to run, `Ctrl+S` to save, `Ctrl+L` to clear output
 - **Security-hardened** — sandboxed Docker container, non-root execution, read-only filesystem
 
 ---
@@ -103,6 +107,10 @@ docker compose up -d --build
 
 Then open **http://localhost:3000** in your browser.
 
+The saved programs live in `./workspace` on the host, which is mounted into
+the container at `/app/workspace`. Your code therefore survives container
+rebuilds — back it up like any other source tree (it is not tracked by git).
+
 ### Stop
 
 ```bash
@@ -148,9 +156,52 @@ Compile and run source code.
 
 **Rate limit:** 15 requests / minute / IP
 
+### `POST /api/compile-file`
+
+Compile and run a file that is already saved in the workspace.
+
+The file is compiled **in place**: the working directory is the directory the file
+lives in, so the program can import / include its neighbours (Java helper
+classes, C headers, Python modules). Compile artifacts are written to a
+throw-away temp directory and removed afterwards, so the workspace never
+collects `.class` files or binaries. The language is derived from the file
+extension — it cannot be overridden.
+
+**Request body** (JSON):
+
+| Field            | Type    | Required | Limits   | Description                                   |
+|------------------|---------|----------|----------|-----------------------------------------------|
+| `path`           | string  | yes      | —        | Workspace-relative path, e.g. `src/Main.java` |
+| `stdin`          | string  | no       | max 4 KB | Standard input for the program                |
+| `strictWarnings` | boolean | no       | —        | Same meaning as in `/api/compile`             |
+
+**Response:** identical to `/api/compile`, plus a `language` field.
+
+**Rate limit:** 15 requests / minute / IP
+
 ### `GET /health`
 
 Returns `{ "status": "ok", "timestamp": "..." }` — used by Docker healthcheck.
+
+### `/api/workspace` — the persistent file store
+
+All paths are **workspace-relative** (relative to `WORKSPACE_DIR`). Absolute
+paths, `..` segments and symlinks that point outside the workspace are
+rejected.
+
+| Method   | Path                | Purpose                                                |
+|----------|---------------------|--------------------------------------------------------|
+| `GET`    | `/tree?path=dir`    | List the children of a directory (lazy loading)        |
+| `GET`    | `/file?path=file`   | Read a text file                                       |
+| `PUT`    | `/file`             | Create / overwrite a file — `{ path, content }`        |
+| `POST`   | `/dir`              | Create a directory (recursively) — `{ path }`          |
+| `POST`   | `/move`             | Rename / move an entry — `{ from, to }`                |
+| `DELETE` | `/entry?path=`      | Delete a file, or a directory with `recursive=true`     |
+| `GET`    | `/download?path=`   | Download a file as an attachment                       |
+| `POST`   | `/upload`           | Upload a file — `{ path, name, contentBase64 }`        |
+
+Single files are limited to 200 KB. Binary files cannot be opened in the
+editor, but they can still be uploaded and downloaded.
 
 ---
 
@@ -160,18 +211,38 @@ Returns `{ "status": "ok", "timestamp": "..." }` — used by Docker healthcheck.
 compile-lab/
 ├── Dockerfile                 # Multi-stage build (deps → runtime)
 ├── docker-compose.yml         # Container config with security hardening
+├── workspace/                 # Persistent file store (mounted as a volume)
 ├── frontend/
 │   ├── index.html             # Split-panel UI shell
 │   ├── css/style.css          # Styles + themes
-│   └── js/app.js              # Monaco editor + language switching + API calls
+│   └── js/
+│       ├── workspace.js       # File tree + workspace API client
+│       └── app.js             # Monaco editor + tabs + language switching
 └── backend/
     ├── package.json
     └── src/
         ├── server.js          # Express app (helmet, CORS, static serving)
         ├── compiler.js        # Core compile/run engine (all 6 languages)
+        ├── workspace.js       # Persistent file store + path security gates
         └── routes/
-            └── compile.js     # POST /api/compile (rate limiting, validation)
+            ├── compile.js     # POST /api/compile (rate limiting, validation)
+            ├── compileFile.js # POST /api/compile-file (run a saved file)
+            └── workspace.js   # /api/workspace/* (CRUD, upload, download)
 ```
+
+### Two ways to run code
+
+| Mode            | Trigger                        | Working directory        | Artifacts            | Cached |
+|-----------------|--------------------------------|--------------------------|----------------------|--------|
+| **Scratch**     | an unsaved editor buffer       | a throw-away `/tmp` dir  | in `/tmp`, deleted    | yes    |
+| **File**        | a file saved in the workspace  | the file's own directory | in `/tmp`, deleted    | no     |
+
+Scratch mode is the classic "type and hit Run" flow and behaves exactly as
+before. File mode is what makes multi-file projects work: the program runs
+with the directory it lives in as its working directory, so it can
+`import` / `#include` the files next to it. In both modes the compiler
+artifacts are written to a temporary directory and deleted afterwards — the
+workspace only ever contains your own source files.
 
 ### How It Works
 
@@ -197,12 +268,13 @@ compile-lab/
 | Non-root user               | Container runs as `appuser` (UID 1001)                       |
 | No privilege escalation     | `no-new-privileges: true`                                    |
 | All capabilities dropped    | `cap_drop: ALL`                                              |
-| Read-only root filesystem   | Only `/tmp` is writable (RAM-backed tmpfs)                   |
+| Read-only root filesystem   | Only `/tmp` (RAM-backed tmpfs) and the `/app/workspace` volume are writable |
 | No shell injection          | All `spawn()` calls use `shell: false`                       |
 | Minimal process environment | Only `PATH` is passed to child processes                     |
 | Output flood protection     | 100 KB cap; process killed on excess                         |
+| Workspace path isolation    | Absolute paths, `..` segments and symlinks leaving the workspace are rejected; the workspace root cannot be deleted |
 | Rate limiting               | 15 compile requests / minute / IP                            |
-| Input size limits           | Source ≤ 50 KB, stdin ≤ 4 KB, body ≤ 60 KB                  |
+| Input size limits           | Source ≤ 50 KB, stdin ≤ 4 KB, body ≤ 256 KB, workspace file ≤ 200 KB |
 | JVM memory limits           | `-Xmx256m` (heap), `-Xss512k` (stack)                        |
 | Container resource limits   | 2 vCPU max, 512 MB RAM max                                   |
 
@@ -252,6 +324,7 @@ Environment variables (set in `docker-compose.yml` or a `.env` file):
 | `PORT`        | `3000`        | Port the server listens on    |
 | `NODE_ENV`    | `production`  | Node.js environment           |
 | `CORS_ORIGIN` | `*`           | Allowed CORS origin(s)        |
+| `WORKSPACE_DIR` | `/app/workspace` (container) · `<repo>/workspace` (local) | Root directory of the persistent file store |
 
 ---
 

@@ -8,7 +8,8 @@
 
 浏览器里的**多语言在线编译器 / 运行器**：支持 Java 17 · Python 3 · C(GCC) · C++(G++) ·
 JavaScript(Node 20) · TypeScript(tsc)，后端 Node.js/Express，前端 Monaco Editor（原生
-HTML/CSS/JS，无构建步骤），执行跑在沙箱化的临时目录里。
+HTML/CSS/JS，无构建步骤），执行跑在沙箱化的临时目录里；**代码可存进容器内挂载的
+`workspace` 目录**（文件树 + 多标签页编辑 + 就地编译，支持多文件工程）。
 
 - **三个远程（双远程 + 源项目）**（2026-12-25 定的）：
 
@@ -29,14 +30,59 @@ HTML/CSS/JS，无构建步骤），执行跑在沙箱化的临时目录里。
 backend/          Node.js/Express 服务
   src/server.js     HTTP 服务（PORT 默认 3000，监听 0.0.0.0）
   src/compiler.js   多语言编译 + 执行引擎（spawn, shell:false）
-  src/routes/compile.js   /api/compile 路由
-  tests/unit/compiler.test.js   单元用例
-  tests/integration/api.test.js 接口用例
+  src/workspace.js  持久化文件层 + 路径安全闸门
+  src/routes/compile.js      /api/compile（临时目录模式）
+  src/routes/compileFile.js  /api/compile-file（就地编译已保存文件）
+  src/routes/workspace.js    /api/workspace/*（CRUD / 上传 / 下载）
+  tests/unit/compiler.test.js       单元用例（含文件模式）
+  tests/unit/workspace.test.js      路径安全 + 文件操作单元用例
+  tests/integration/api.test.js     接口用例
+  tests/integration/workspace-api.test.js  工作区接口用例
   jest.config.js    testTimeout 30s / coverage 收集 src/**
-frontend/         静态页（index.html + js/app.js + css/style.css），无构建
+frontend/         静态页，无构建
+  index.html        UI 外壳（左侧文件栏 + 标签页栏）
+  js/workspace.js   文件树 + 工作区 API 客户端
+  js/app.js         Monaco 编辑器 + 多标签页 + 语言切换
+  css/style.css     样式 + 主题
+workspace/        持久化工作区（本地开发用；容器里是挂载卷）
 Dockerfile / docker-compose.yml   容器化（镜像 ghcr.io/rynocode/compile-lab）
 .github/workflows/  unit-tests / integration-tests / security-scan / docker-publish
 ```
+
+## 工作区（代码持久化）
+
+`WORKSPACE_DIR` 指向工作区根目录（容器内 `/app/workspace`，本地默认 `<repo>/workspace`）。
+**所有用户代码都落在这里**，容器里通过卷映射到宿主机 ⇒ 重建容器不丢代码。
+
+| 端点                              | 作用                                   |
+| --------------------------------- | -------------------------------------- |
+| `GET  /api/workspace/tree?path=`  | 列目录（前端懒加载）                   |
+| `GET  /api/workspace/file?path=`  | 读文本文件                             |
+| `PUT  /api/workspace/file`        | 存文件 `{path, content}`（自动建父目录）|
+| `POST /api/workspace/dir`         | 建目录 `{path}`（递归）                 |
+| `POST /api/workspace/move`        | 重命名/移动 `{from, to}`               |
+| `DELETE /api/workspace/entry?path=` | 删除（目录需 `recursive=true`）      |
+| `GET  /api/workspace/download?path=` | 下载                                |
+| `POST /api/workspace/upload`      | 上传 `{path, name, contentBase64}`     |
+| `POST /api/compile-file`          | 运行**已保存**的文件（就地编译）       |
+
+**两种运行模式**（`compiler.js` 同一套管线，两个入口）：
+
+| 模式     | 触发                  | 工作目录             | 产物            | 缓存 |
+| -------- | --------------------- | -------------------- | --------------- | ---- |
+| 临时模式 | 编辑器里没保存的草稿  | `/tmp` 临时目录      | 临时目录，用完删 | 有   |
+| 文件模式 | 工作区里保存过的文件  | **文件所在目录**     | 临时目录，用完删 | 无   |
+
+文件模式 ⇒ 程序可以 `import` / `#include` 同目录的其它文件（多文件工程）；
+产物**永远**写临时目录 ⇒ 工作区里不会留下 `.class` / 二进制。
+
+⚠️ **路径安全四道闸门**（`src/workspace.js` 的 `resolveSafe` / `assertRealPathInside`）：
+绝对路径、`..` 段、空字节一律拒绝 ⇒ 解析后必须仍在根目录内 ⇒ 对最近存在的
+祖先 `realpath` 再验一次（挡符号链接逃逸）⇒ 单文件 ≤ 200 KB。
+**根目录不可删**；写文件是原子的（临时文件 + rename）。
+
+⚠️ 六语言共用一条管线（`runPipeline`），改 `compiler.js` 会波及全部语言 ⇒
+改完必须跑 `npm run test:unit`。文件模式**不走缓存**（同目录其它文件变了输出也会变）。
 
 ## 本机现状与环境
 
@@ -64,6 +110,8 @@ Dockerfile / docker-compose.yml   容器化（镜像 ghcr.io/rynocode/compile-la
 | `npm run test:unit`                          | `tests/unit`              | 定向 ✅ |
 | `npm run test:integration`                   | `tests/integration`       | 定向 ✅ |
 | `npx jest tests/unit/compiler.test.js`       | 点名文件                  | 定向 ✅ |
+| `npx jest tests/unit/workspace.test.js`      | 点名文件                  | 定向 ✅ |
+| `npx jest tests/integration/workspace-api.test.js` | 点名文件             | 定向 ✅ |
 | `npm test`                                   | **全量**（unit+integration）| ⛔ 全量 |
 
 ⚠️ 工作区规矩：**只跑与本次改动相关的定向子集**；`npm test` 属全量套件，
@@ -76,7 +124,11 @@ Dockerfile / docker-compose.yml   容器化（镜像 ghcr.io/rynocode/compile-la
 - ⚠️ **安全相关的约束不要放宽**：spawn 一律 `shell:false`、JVM `-Xmx256m/-Xss512k`、
   输出上限 100 KB、临时目录 UUID 隔离、编译 10 s / 运行 5 s 超时 SIGKILL。
   改这里要同步看 `tests/unit/compiler.test.js` 里的断言。
-- 前端是**原生 JS**，没有构建/类型检查步骤 ⇒ 改完只能靠手点页面 + `npm run test:integration`。
+- ⚠️ **工作区的路径闸门不要放宽**：`resolveSafe` / `assertRealPathInside` 是
+  防目录穿越与符号链接逃逸的唯一防线 ⇒ 改 `src/workspace.js` 必须跑
+  `npx jest tests/unit/workspace.test.js`。
+- ⚠️ 前端是**原生 JS**，没有构建/类型检查步骤 ⇒ 改完只能靠手点页面 +
+  `npm run test:integration`。（本机有 Chromium，可用 CDP 无头跑一遍真实交互。）
 
 ## 任务总结
 

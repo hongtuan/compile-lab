@@ -123,9 +123,43 @@
   ═══════════════════════════════════════════════════════════════════ -->
   <main class="workspace" role="main">
 
+    <!-- ── File sidebar ─────────────────────────────────────────── -->
+    <aside class="sidebar" id="file-sidebar" aria-label="Workspace files">
+
+      <div class="sidebar__header">
+        <span class="sidebar__title">Workspace</span>
+        <div class="sidebar__actions">
+          <button id="btn-new-file" class="sidebar__btn" title="New file"
+                  aria-label="New file">＋File</button>
+          <button id="btn-new-dir" class="sidebar__btn" title="New folder"
+                  aria-label="New folder">＋Dir</button>
+          <button id="btn-upload" class="sidebar__btn" title="Upload a file"
+                  aria-label="Upload file">↑</button>
+          <button id="btn-refresh-tree" class="sidebar__btn" title="Refresh the file tree"
+                  aria-label="Refresh file tree">⟳</button>
+        </div>
+      </div>
+
+      <div class="sidebar__tree" id="file-tree" role="tree"
+           aria-label="File tree"></div>
+
+      <div class="sidebar__footer" id="workspace-status" aria-live="polite"></div>
+
+      <!-- Hidden file picker used by the Upload button -->
+      <input type="file" id="ws-upload-input" multiple hidden />
+    </aside>
+
+    <!-- ── Sidebar resizer ───────────────────────────────────────── -->
+    <div class="resizer resizer--sidebar" id="sidebar-resizer"
+         role="separator" aria-orientation="vertical"
+         aria-label="Resize the file sidebar" tabindex="0"></div>
+
     <!-- ── Editor panel ─────────────────────────────────────────── -->
     <section class="panel panel--editor" id="editor-panel"
              aria-label="Code editor">
+
+      <!-- Open-file tabs -->
+      <div class="tabs" id="tab-bar" role="tablist" aria-label="Open files"></div>
 
       <div class="panel__header">
         <!-- Filename updates dynamically via JS when language changes -->
@@ -136,6 +170,10 @@
         <span id="java-ext" style="display: inline-block; opacity: 0.7; font-family: monospace; font-size: 0.9em;">.java</span>
 
         <div class="panel__header-actions">
+          <button id="btn-save-code" class="panel__header-btn"
+                  title="Save the current file (Ctrl+S)" aria-label="Save file">
+            Save
+          </button>
           <button id="btn-copy-code" class="panel__header-btn"
                   title="Copy source code" aria-label="Copy code">
             Copy
@@ -221,7 +259,27 @@
   </footer>
 
   <!-- App logic -->
+  <script src="/js/workspace.js" defer></script>
   <script src="/js/app.js" defer></script>
+
+  <!-- ═══════════════════════════════════════════════════════════════
+       MODAL — used for creating / renaming files and folders
+       ═══════════════════════════════════════════════════════════════ -->
+  <div class="modal-backdrop" id="ws-modal" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="ws-modal-title">
+      <div class="modal__title" id="ws-modal-title"></div>
+      <input type="text" id="ws-modal-input" class="modal__input" spellcheck="false"
+             autocomplete="off" aria-label="Name" />
+      <div class="modal__hint" id="ws-modal-hint"></div>
+      <div class="modal__actions">
+        <button id="ws-modal-cancel" class="modal__btn">Cancel</button>
+        <button id="ws-modal-ok" class="modal__btn modal__btn--primary">OK</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Context menu for file-tree entries -->
+  <div class="ctx" id="ws-context-menu" hidden></div>
 
 </body>
 </html>

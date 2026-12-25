@@ -7,6 +7,8 @@ const helmet       = require('helmet');
 const cors         = require('cors');
 const path         = require('path');
 const compileRoute = require('./routes/compile');
+const compileFileRoute = require('./routes/compileFile');
+const workspaceRoute  = require('./routes/workspace');
 
 const app  = express();
 const PORT = process.env.PORT || 3000;
@@ -50,16 +52,20 @@ app.use(
   })
 );
 
-// ─── Body parsing (50 KB max) ────────────────────────────────────────────────
-app.use(express.json({ limit: '60kb' }));
-app.use(express.urlencoded({ extended: false, limit: '60kb' }));
+// ─── Body parsing ────────────────────────────────────────────────────────────
+// The global limit is generous enough for the largest workspace file
+// (200 KB); the compile route enforces its own stricter 50 KB source limit.
+app.use(express.json({ limit: '256kb' }));
+app.use(express.urlencoded({ extended: false, limit: '256kb' }));
 
 // ─── Static frontend ─────────────────────────────────────────────────────────
 const FRONTEND_DIR = path.join(__dirname, '..', '..', 'frontend');
 app.use(express.static(FRONTEND_DIR));
 
 // ─── API routes ──────────────────────────────────────────────────────────────
-app.use('/api/compile', compileRoute);
+app.use('/api/compile',      compileRoute);
+app.use('/api/compile-file', compileFileRoute);
+app.use('/api/workspace',    workspaceRoute);
 
 // ─── Health check ─────────────────────────────────────────────────────────────
 app.get('/health', (_req, res) => {

@@ -40,5 +40,8 @@ docker-compose.override.yml
 # Temp files (compiler scratch dirs)
 /tmp/
 
+# User workspace (saved program files — mounted into the container)
+workspace/
+
 # Project docs
 SUGGESTIONS.md

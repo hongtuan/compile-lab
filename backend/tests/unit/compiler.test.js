@@ -63,7 +63,7 @@
  * ─── extractClassName() helpers ────────────────────────────────────────────
  */
 
-const { compileAndRun, extractClassName } = require('../../src/compiler');
+const { compileAndRun, compileAndRunFile, extractClassName, detectLanguage } = require('../../src/compiler');
 
 // ═════════════════════════════════════════════════════════════════════════════
 // extractClassName()
@@ -613,5 +613,134 @@ describe('C++ — strictWarnings (-Wall)', () => {
     expect(result.output.trim()).toBe('Hello');
     expect(result.stage).toBe('execution');
     expect(result.error).toBe('');
+  });
+});
+
+// ═════════════════════════════════════════════════════════════════════════════
+// FILE MODE — compileAndRunFile() (run a file saved in the workspace)
+// ═════════════════════════════════════════════════════════════════════════════
+
+describe('detectLanguage()', () => {
+
+  test('maps known extensions to languages', () => {
+    expect(detectLanguage('Main.java')).toBe('java');
+    expect(detectLanguage('script.py')).toBe('python');
+    expect(detectLanguage('a.c')).toBe('c');
+    expect(detectLanguage('a.cpp')).toBe('cpp');
+    expect(detectLanguage('a.cc')).toBe('cpp');
+    expect(detectLanguage('a.js')).toBe('javascript');
+    expect(detectLanguage('a.ts')).toBe('typescript');
+  });
+
+  test('returns null for an unknown extension', () => {
+    expect(detectLanguage('notes.txt')).toBeNull();
+    expect(detectLanguage('Makefile')).toBeNull();
+  });
+});
+
+describe('compileAndRunFile() — file mode', () => {
+
+  const fs   = require('fs');
+  const os   = require('os');
+  const path = require('path');
+
+  let workDir;
+
+  beforeEach(() => {
+    workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'compiler-file-'));
+  });
+
+  afterEach(() => {
+    fs.rmSync(workDir, { recursive: true, force: true });
+  });
+
+  /** Write a source file into the working directory and return its path. */
+  function writeFile(name, content) {
+    const abs = path.join(workDir, name);
+    fs.writeFileSync(abs, content, 'utf8');
+    return abs;
+  }
+
+  test('41. runs a saved Python file', async () => {
+    const file = writeFile('hello.py', 'print("Hello, file mode!")');
+    const result = await compileAndRunFile(file);
+
+    expect(result.success).toBe(true);
+    expect(result.output.trim()).toBe('Hello, file mode!');
+    expect(result.stage).toBe('execution');
+    expect(result._tempDir).toBeTruthy();
+  });
+
+  test('42. a saved Python file can import a sibling module', async () => {
+    writeFile('helper.py', 'def value():\n    return 42');
+    const file = writeFile('main.py', 'from helper import value\nprint(value())');
+
+    const result = await compileAndRunFile(file);
+    expect(result.success).toBe(true);
+    expect(result.output.trim()).toBe('42');
+  });
+
+  test('43. a saved C file can include a sibling header', async () => {
+    writeFile('greet.h', '#define GREET "hi"');
+    const file = writeFile(
+      'main.c',
+      '#include <stdio.h>\n#include "greet.h"\nint main(){ printf("%s\\n", GREET); return 0; }'
+    );
+
+    const result = await compileAndRunFile(file);
+    expect(result.success).toBe(true);
+    expect(result.output.trim()).toBe('hi');
+  });
+
+  test('44. a saved Java file can use a sibling class', async () => {
+    writeFile('Helper.java', 'class Helper { static String greet() { return "hi helper"; } }');
+    const file = writeFile(
+      'Main.java',
+      'public class Main { public static void main(String[] a) { System.out.println(Helper.greet()); } }'
+    );
+
+    const result = await compileAndRunFile(file);
+    expect(result.success).toBe(true);
+    expect(result.output.trim()).toBe('hi helper');
+  });
+
+  test('45. reads stdin in file mode', async () => {
+    const file = writeFile('echo.py', 'name = input()\nprint(f"Hi, {name}!")');
+    const result = await compileAndRunFile(file, { stdin: 'Alice' });
+
+    expect(result.success).toBe(true);
+    expect(result.output.trim()).toBe('Hi, Alice!');
+  });
+
+  test('46. leaves no build artifacts next to the source file', async () => {
+    const file = writeFile('main.c', '#include <stdio.h>\nint main(){ printf("x\\n"); return 0; }');
+    await compileAndRunFile(file);
+
+    expect(fs.readdirSync(workDir)).toEqual(['main.c']);
+  });
+
+  test('47. rejects a file with an unsupported extension', async () => {
+    const file = writeFile('notes.txt', 'plain text');
+    const result = await compileAndRunFile(file);
+
+    expect(result.success).toBe(false);
+    expect(result.stage).toBe('validation');
+    expect(result.error).toMatch(/unsupported file type/i);
+  });
+
+  test('48. reports a missing file as a validation error', async () => {
+    const result = await compileAndRunFile(path.join(workDir, 'ghost.py'));
+    expect(result.success).toBe(false);
+    expect(result.stage).toBe('validation');
+  });
+
+  test('49. surfaces a compile error without leaking absolute paths', async () => {
+    const file = writeFile('broken.c', 'int main() { return }');
+    const result = await compileAndRunFile(file);
+
+    expect(result.success).toBe(false);
+    expect(result.stage).toBe('compilation');
+    expect(result.error).toMatch(/error/i);
+    expect(result.error).not.toContain(workDir);
   });
 });
