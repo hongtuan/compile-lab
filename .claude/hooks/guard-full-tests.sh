@@ -18,6 +18,11 @@
 #   · pnpm 脚本名在「全量清单」里且后面不是冒号 ⇒ 拦（比如 test:e2e 拦、test:e2e:report 不拦）
 #   · npm test / npm run test / npm run test:coverage ⇒ 拦（完整命令词；test:unit 这类子集不拦）
 #   · 裸 jest / npx jest（没点名测试文件、没带 --testPathPattern / -t）⇒ 拦
+#
+# ⚠️ **本文件是 compile-lab 自己的项目级副本** ⇒ 只管**本项目**的栈：Node/Jest。
+#    工作区层那份（~/workspace/.claude/hooks/）是所有项目的并集（pytest / pnpm / npm+jest）。
+#    ⚠️ **别的项目的钩子副本不需要跟着改** —— 各项目只覆盖自己用得到的栈，
+#    各副本之间没有一致性校验，刻意允许按项目裁剪。
 
 set -u
 
@@ -49,7 +54,8 @@ case "$cmd" in
     #    否则它会被误认成 pytest 的 "-m 标记过滤"参数而放行整个套件。
     norm=$(printf '%s' "$cmd" | sed 's/-m pytest/-m__INVOCATION__/g; s/-m pytest3/-m__INVOCATION__/g')
     # 点名了具体测试文件 ⇒ 定向子集
-    if printf '%s' "$norm" | grep -qE '[A-Za-z0-9_./-]+\.py'; then
+    #    （字符类里带上 <>：否则钩子自己提示的 "test_<相关模块>.py" 会被自己拦下）
+    if printf '%s' "$norm" | grep -qE '[A-Za-z0-9_./<>-]+\.py'; then
       reason=""
     # 带 -k / -m 过滤 ⇒ 定向子集
     elif printf '%s' "$norm" | grep -qE '(^|[[:space:]])(-k|--tb|-m)([[:space:]]|=)'; then
