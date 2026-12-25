@@ -185,6 +185,22 @@
         </div>
       </div>
 
+      <!-- Paste target — shown when the browser refuses programmatic
+           clipboard reads (plain HTTP). The user pastes here with the native
+           Ctrl+V; the text is then inserted at the editor's cursor. -->
+      <div class="paste-target" id="paste-target" hidden>
+        <div class="paste-target__hint">
+          This browser will not let the page read the clipboard.
+          Press <kbd>Ctrl</kbd>+<kbd>V</kbd> below — the text is inserted at
+          the cursor position in the editor.
+          <button id="btn-paste-cancel" class="paste-target__cancel"
+                  type="button">Cancel</button>
+        </div>
+        <textarea id="paste-target-input" class="paste-target__input"
+                  spellcheck="false" autocomplete="off"
+                  aria-label="Paste target"></textarea>
+      </div>
+
       <!-- Monaco Editor mounts here -->
       <div id="monaco-editor" role="textbox"
            aria-label="Source code editor"

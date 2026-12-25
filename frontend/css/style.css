@@ -235,6 +235,7 @@ html, body {
   flex     : 1 1 55%;
   min-width: 280px;
   border-right: 1px solid var(--border);
+  position : relative;   /* anchor for the paste target overlay */
 }
 
 #monaco-editor {
@@ -711,6 +712,69 @@ html, body {
   color     : #e5534b;
 }
 .modal__btn--danger:hover { background: #e5534b; color: #fff; }
+
+/* ═══════════════════════════════════════════════════════════════
+   PASTE TARGET
+   Shown when the browser refuses programmatic clipboard reads
+   (plain HTTP) — the user pastes here with the native Ctrl+V.
+   ═══════════════════════════════════════════════════════════════ */
+
+.paste-target {
+  position   : absolute;
+  top       : 42px;
+  right     : 14px;
+  z-index   : 30;
+  width     : min(430px, calc(100% - 28px));
+  padding   : 10px 12px;
+  background: var(--bg-panel);
+  border    : 1px solid var(--accent);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  display   : flex;
+  flex-direction: column;
+  gap      : 8px;
+}
+.paste-target[hidden] { display: none; }
+
+.paste-target__hint {
+  font-size: .74rem;
+  color    : var(--text-muted);
+  line-height: 1.5;
+}
+.paste-target__hint kbd {
+  font-family: var(--font-mono);
+  font-size  : .72rem;
+  padding    : 1px 4px;
+  border     : 1px solid var(--border);
+  border-radius: 3px;
+  background : var(--bg-input);
+  color      : var(--text-primary);
+}
+
+.paste-target__cancel {
+  background  : transparent;
+  border      : none;
+  color       : var(--accent);
+  font-size   : .74rem;
+  cursor      : pointer;
+  text-decoration: underline;
+  padding     : 0 0 0 6px;
+}
+.paste-target__cancel:hover { color: var(--accent-hover); }
+
+.paste-target__input {
+  background   : var(--bg-input);
+  border       : 1px solid var(--border);
+  color        : var(--text-primary);
+  font-family  : var(--font-mono);
+  font-size    : .8rem;
+  min-height   : 64px;
+  resize       : vertical;
+  padding      : 6px 8px;
+  border-radius: var(--radius);
+  outline      : none;
+}
+.paste-target__input:focus { border-color: var(--accent); }
 
 /* ═══════════════════════════════════════════════════════════════
    CONTEXT MENU

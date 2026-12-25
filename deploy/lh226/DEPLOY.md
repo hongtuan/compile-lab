@@ -71,6 +71,21 @@ cd ~/complab/deploy/lh226
 
 ### 更新代码的标准动作（在开发机上）
 
+**一条命令**（推荐）—— `publish.sh` 把「打包 → 传输 → 解包 → 同步 compose/部署脚本 →
+服务器上 deploy.sh」串成一步：
+
+```bash
+bash deploy/lh226/publish.sh              # 打包 + 传输 + 重新构建 + 切换
+bash deploy/lh226/publish.sh --no-build   # 只切换，复用已有镜像
+bash deploy/lh226/publish.sh --status     # 只看状态
+bash deploy/lh226/publish.sh --rollback   # 回滚到源项目镜像
+bash deploy/lh226/publish.sh --dry-run    # 只打印将要执行的命令，不动服务器
+```
+
+目标主机默认取 ssh 别名 `lh226`（可用 `DEPLOY_HOST=xxx` 覆盖）。
+
+**手工三步**（等价，脚本不可用时的退路）：
+
 ```bash
 # 1. 打包源码（排除 node_modules/.git/workspace）
 tar czf /tmp/compile-lab-src.tar.gz -C /home/cdev/workspace/compile-lab \

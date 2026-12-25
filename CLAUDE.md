@@ -104,6 +104,7 @@ deploy/lh226/     lh226 服务器的部署脚本 + 文档 + .env 模板
 
 `deploy/lh226/` 里是 lh226 的部署资产：
 - `deploy.sh` —— 构建 / 切换 / `--status` / `--rollback`；**构建期间旧容器继续服务（零停机）**
+- `publish.sh` —— **开发机侧一条命令发布**（打包 → scp → 解包 → 同步 compose/部署脚本 → 跑服务器上的 `deploy.sh`）；`--dry-run` 只打印命令
 - `DEPLOY.md` —— 部署说明（布局、uid 由来、更新步骤、回滚、验证边界）
 - `.env.example` —— 本机实际值的模板（`.env` **不入库**，见 `.gitignore`）
 

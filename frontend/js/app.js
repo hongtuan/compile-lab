@@ -10,7 +10,9 @@
  *     which still runs in a throw-away temp directory.
  *   - Unsaved-changes guard: closing a dirty tab (or the page) asks first.
  *   - Clipboard: Copy (whole file) and Paste (at the cursor), both with a
- *     fallback for browsers that expose no Clipboard API (plain HTTP).
+ *     fallback for browsers that expose no Clipboard API (plain HTTP) —
+ *     the paste target takes the native Ctrl+V and drops the text at the
+ *     remembered cursor position.
  *   - Language selector: switches Monaco mode, boilerplate, filename, footer.
  *   - Example selector: language-filtered snippets.
  *   - Render stdout / stderr results with stage badges.
@@ -293,6 +295,9 @@ const $btnClear    = document.getElementById('btn-clear-output');
 const $btnCopy     = document.getElementById('btn-copy-code');
 const $btnPaste    = document.getElementById('btn-paste-code');
 const $btnSave     = document.getElementById('btn-save-code');
+const $pasteTarget = document.getElementById('paste-target');
+const $pasteTargetInput = document.getElementById('paste-target-input');
+const $btnPasteCancel  = document.getElementById('btn-paste-cancel');
 const $btnStdin    = document.getElementById('btn-toggle-stdin');
 const $exampleSel  = document.getElementById('example-select');
 const $outputTerm  = document.getElementById('output-terminal');
@@ -1036,6 +1041,63 @@ function selectAllInEditor() {
   monacoEditor.focus();
 }
 
+// ─── Paste target ────────────────────────────────────────────────────────────
+// Browsers hand out clipboard content to a *native* paste event only. The
+// programmatic routes (`navigator.clipboard.readText` and
+// `document.execCommand('paste')`) are both unavailable on a page served over
+// plain HTTP — Chrome allows execCommand('copy') but refuses to paste.
+//
+// So when a read is not possible, the Paste button opens a small textarea:
+// the user presses Ctrl+V there (a native paste, always allowed) and the
+// captured text is inserted at the cursor position of the editor.
+
+/** The editor selection the paste target remembers. */
+let pasteAnchor = null;
+
+/** Open the paste target and remember where the text has to land. */
+function openPasteTarget() {
+  if (!$pasteTarget) return;
+
+  pasteAnchor = monacoEditor ? monacoEditor.getSelection() : null;
+
+  $pasteTarget.hidden = false;
+  $pasteTargetInput.value = '';
+  $pasteTargetInput.focus();
+  $pasteTargetInput.select();
+}
+
+/** Close the paste target without inserting anything. */
+function closePasteTarget() {
+  if (!$pasteTarget) return;
+  $pasteTarget.hidden = true;
+  $pasteTargetInput.value = '';
+  pasteAnchor = null;
+  if (monacoEditor) monacoEditor.focus();
+}
+
+/**
+ * Insert text at a remembered position.
+ *
+ * @param {string} text
+ * @param {Object} [anchor] the range to insert at (defaults to the current
+ *        cursor position)
+ */
+function insertAtAnchor(text, anchor) {
+  if (!monacoEditor) return;
+
+  const range = anchor
+    || monacoEditor.getSelection()
+    || new monaco.Range(1, 1, 1, 1);
+
+  monacoEditor.executeEdits('paste', [{
+    range           : range,
+    text            : text,
+    forceMoveMarkers: true,
+  }]);
+  monacoEditor.focus();
+  pasteAnchor = null;
+}
+
 // ─── Event listeners ──────────────────────────────────────────────────────────
 $langSel.addEventListener('change', () => switchLanguage($langSel.value));
 
@@ -1080,7 +1142,10 @@ $btnPaste.addEventListener('click', async () => {
   const text = await readClipboardText();
 
   if (text === null) {
-    setFooterMessage('This page may not read the clipboard — click in the editor and press Ctrl+V');
+    // The browser refuses programmatic clipboard reads → let the user paste
+    // natively into the paste target; the text lands at the cursor.
+    openPasteTarget();
+    setFooterMessage('Paste with Ctrl+V in the box — the text goes to the cursor position');
     return;
   }
   if (!text) {
@@ -1090,6 +1155,53 @@ $btnPaste.addEventListener('click', async () => {
 
   insertAtCursor(text);
   setFooterMessage(`Pasted ${text.length} characters at the cursor`);
+});
+
+// ─── Paste target events ─────────────────────────────────────────────────────
+
+// A native paste (Ctrl+V) inside the target: take the text and insert it
+// at the position the cursor had when the target was opened.
+$pasteTargetInput.addEventListener('paste', (e) => {
+  e.preventDefault();
+
+  const data  = e.clipboardData || window.clipboardData;
+  const text  = data ? (data.getData('text/plain') || data.getData('text')) : '';
+  const anchor = pasteAnchor;
+
+  closePasteTarget();
+
+  if (!text) {
+    setFooterMessage('The clipboard was empty');
+    return;
+  }
+
+  insertAtAnchor(text, anchor);
+  setFooterMessage(`Pasted ${text.length} characters at the cursor`);
+});
+
+// Ctrl+Enter confirms whatever sits in the target box (for browsers that
+// paste into the box without firing a paste event).
+$pasteTargetInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    e.preventDefault();
+    closePasteTarget();
+    return;
+  }
+  if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+    e.preventDefault();
+    const text   = $pasteTargetInput.value;
+    const anchor = pasteAnchor;
+    closePasteTarget();
+    if (text) {
+      insertAtAnchor(text, anchor);
+      setFooterMessage(`Pasted ${text.length} characters at the cursor`);
+    }
+  }
+});
+
+$btnPasteCancel.addEventListener('click', () => {
+  closePasteTarget();
+  setFooterMessage('Paste cancelled');
 });
 
 $btnStdin.addEventListener('click', () => {
