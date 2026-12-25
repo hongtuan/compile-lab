@@ -134,6 +134,13 @@ const Workspace = (function () {
       const onCancel = () => finish(null);
       const onBackdrop = (e) => { if (e.target === backdrop) onCancel(); };
       const onKeydown = (e) => {
+        // ⚠️ An IME (拼音 / 候选词) uses Enter to **confirm the candidate
+        //    word**. While a composition is in progress the input still holds
+        //    the *old* text — committing here would submit a stale value and
+        //    silently rename the file to the wrong name. So: ignore Enter
+        //    while composing, let the composition finish first.
+        if (e.isComposing || e.keyCode === 229) return;
+
         if (e.key === 'Enter') { e.preventDefault(); onOk(); }
         else if (e.key === 'Escape') { e.preventDefault(); onCancel(); }
       };

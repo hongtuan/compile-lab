@@ -743,4 +743,30 @@ describe('compileAndRunFile() — file mode', () => {
     expect(result.error).toMatch(/error/i);
     expect(result.error).not.toContain(workDir);
   });
+
+  // ── Core dumps ───────────────────────────────────────────────────────────
+  // In file mode the child runs with the source file's own directory as its
+  // working directory, so a segfaulting program makes the kernel drop
+  // `core.<pid>` into the user's workspace. It must be swept away again.
+  test('50. removes the core dump a crashing program leaves behind', async () => {
+    const file = writeFile('segv.c', 'int main(){ int *p = 0; *p = 1; return 0; }');
+    const result = await compileAndRunFile(file);
+
+    expect(result.success).toBe(false);          // the program crashed
+    const leftovers = fs.readdirSync(workDir).filter((n) => /^core(\.\d+)*$/.test(n));
+    expect(leftovers).toEqual([]);
+    expect(fs.readdirSync(workDir)).toEqual(['segv.c']);
+  });
+
+  test('51. keeps a user file called "core" that the run did not create', async () => {
+    const keep = writeFile('core', 'my own file\n');
+    const old  = new Date(Date.now() - 60_000);   // a minute ago
+    fs.utimesSync(keep, old, old);
+
+    const file = writeFile('ok.c', 'int main(){ return 0; }');
+    await compileAndRunFile(file);
+
+    expect(fs.existsSync(keep)).toBe(true);
+    expect(fs.readFileSync(keep, 'utf8')).toBe('my own file\n');
+  });
 });

@@ -155,6 +155,15 @@ deploy/lh226/     lh226 服务器的部署脚本 + 文档 + .env 模板
 - ⚠️ **工作区的路径闸门不要放宽**：`resolveSafe` / `assertRealPathInside` 是
   防目录穿越与符号链接逃逸的唯一防线 ⇒ 改 `src/workspace.js` 必须跑
   `npx jest tests/unit/workspace.test.js`。
+- ⚠️ **用户的崩溃不许污染工作区**：文件模式下子进程的 cwd = 源文件所在目录
+  （就是 workspace），用户程序段错误 ⇒ 内核把 `core.<pid>` 写进用户的目录。
+  两道防线：`docker-compose.yml` 的 `ulimits.core = 0`（容器级，禁止转储）+
+  `compiler.js` 的 `cleanupCoreDumps()`（兜底扫掉本次运行产生的 core）。
+  ⚠️ 别把 `ulimits` 从 compose 里删了 —— 只剩代码兜底时，非 compose 部署
+  （裸 `docker run`、本地开发）仍会漏。
+- ⚠️ **中文文件名 / 输入法**：改名弹窗里 `Enter` 会**同时**被 IME 用来确认候选词
+  ⇒ 组合期间提交会读到旧值（改错名字）。`workspace.js` 的 `promptModal` 与
+  `app.js` 的 `confirmModal` 都已挡掉 `e.isComposing`；新增弹窗要照抄。
 - ⚠️ 前端是**原生 JS**，没有构建/类型检查步骤 ⇒ 改完只能靠手点页面 +
   `npm run test:integration`。（本机有 Chromium，可用 CDP 无头跑一遍真实交互。）
 

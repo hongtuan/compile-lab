@@ -323,7 +323,7 @@ const $strictToggle = document.getElementById('strict-warnings-toggle');
 let monacoEditor    = null;
 let isRunning       = false;
 let isDarkTheme     = true;
-let currentLanguage = 'java';
+let currentLanguage = 'c';
 
 /**
  * Open tabs, keyed by an internal id.
@@ -374,8 +374,8 @@ require(['vs/editor/editor.main'], () => {
   monacoEditor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS,  saveActive);
   monacoEditor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyL,  clearOutput);
 
-  // The editor starts on an unsaved Java buffer.
-  openDraft('java');
+  // The editor starts on an unsaved C buffer.
+  openDraft('c');
 });
 
 // ─── Tab management ──────────────────────────────────────────────────────────
@@ -480,7 +480,7 @@ function closeTab(tab) {
   if (wasActive) {
     const next = tabs.values().next().value;
     if (next) activateTab(next);
-    else openDraft(currentLanguage || 'java');
+    else openDraft(currentLanguage || 'c');
   } else {
     renderTabs();
   }
@@ -711,6 +711,10 @@ function confirmModal(title, message) {
     const onCancel  = () => finish('cancel');
     const onBackdrop = (e) => { if (e.target === backdrop) onCancel(); };
     const onKeydown = (e) => {
+      // Ignore Enter while an IME composition is in progress (see the same
+      // guard in workspace.js → promptModal).
+      if (e.isComposing || e.keyCode === 229) return;
+
       if (e.key === 'Escape') { e.preventDefault(); onCancel(); }
       else if (e.key === 'Enter') { e.preventDefault(); onSave(); }
     };
@@ -1288,7 +1292,7 @@ Workspace.init({
 });
 
 // ─── Initialise example filter for the default language ──────────────────────
-filterExamples('java');
+filterExamples('c');
 
 // ─── Drag-to-resize splitter ──────────────────────────────────────────────────
 (function initResizer() {

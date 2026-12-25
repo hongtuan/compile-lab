@@ -710,6 +710,60 @@ async function compileAndRun(sourceCode, stdin = '', language = 'java', options 
   }
 }
 
+// ── Core-dump cleanup ────────────────────────────────────────────────────────
+// The kernel writes a core dump into the *current working directory* of a
+// crashing process. In file mode the child runs with cwd = the directory the
+// source file lives in — which is the user's workspace — so a segfaulting
+// program drops `core.<pid>` right into the user's files.
+//
+// The container is also configured with `ulimits.core = 0` (see
+// docker-compose.yml), which stops the dumps at the source. This sweep is the
+// safety net for deployments that don't use that compose file (and for the
+// dumps that already exist).
+
+/** Kernel core-dump naming: `core`, `core.<pid>`, `core.<pid>.<tid>`. */
+const CORE_DUMP_RE = /^core(\.\d+)*$/;
+
+/**
+ * Remove core dumps the user's program left behind in `dir`.
+ *
+ * Only files that match the kernel's core-dump naming *and* were touched
+ * during this run are removed — a user's own file called "core" (with an
+ * older mtime) is left alone.
+ *
+ * @param {string} dir       directory to sweep
+ * @param {number} sinceMs   timestamp (ms) the run started at
+ * @returns {Promise<number>} how many files were removed
+ */
+async function cleanupCoreDumps(dir, sinceMs) {
+  let entries;
+  try {
+    entries = await fs.promises.readdir(dir, { withFileTypes: true });
+  } catch (_) {
+    return 0;
+  }
+
+  // One second of slack — file mtimes are coarse on some filesystems.
+  const threshold = sinceMs - 1000;
+
+  let removed = 0;
+  for (const entry of entries) {
+    if (!entry.isFile() || !CORE_DUMP_RE.test(entry.name)) continue;
+
+    const abs = path.join(dir, entry.name);
+    try {
+      const stat = await fs.promises.stat(abs);
+      if (stat.mtimeMs < threshold) continue;   // not from this run
+      await fs.promises.rm(abs, { force: true });
+      removed += 1;
+    } catch (_) {
+      /* Raced with another sweep — nothing to do. */
+    }
+  }
+
+  return removed;
+}
+
 /**
  * Compile and run a file that already exists on disk (file mode).
  *
@@ -730,6 +784,10 @@ async function compileAndRun(sourceCode, stdin = '', language = 'java', options 
  */
 async function compileAndRunFile(absPath, options = {}) {
   const { stdin = '', strictWarnings = false } = options;
+
+  // Remember when the run starts — core dumps are only swept if they were
+  // produced by *this* run (see cleanupCoreDumps).
+  const runStartedAt = Date.now();
 
   // ── 1. Read the file ───────────────────────────────────────────────────────
   let source;
@@ -793,9 +851,14 @@ async function compileAndRunFile(absPath, options = {}) {
       sourcePath    : language === 'java' ? workDir : null,
     });
 
+    // A crashing program leaves a core dump in the working directory —
+    // in file mode that *is* the user's workspace. Sweep it away.
+    await cleanupCoreDumps(workDir, runStartedAt);
+
     // File mode is never cached — sibling files may change the output.
     return { ...result, _tempDir: tempDir };
   } catch (err) {
+    await cleanupCoreDumps(workDir, runStartedAt);
     await fs.promises.rm(tempDir, { recursive: true, force: true }).catch(() => {});
     throw err;
   }

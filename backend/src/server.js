@@ -52,6 +52,17 @@ app.use(
   })
 );
 
+// ─── Reverse proxy ───────────────────────────────────────────────────────────
+// Behind a reverse proxy (nginx) the client IP only shows up in
+// `X-Forwarded-For`. Without this, `req.ip` is the proxy's address, so the
+// rate limiters count *every* visitor as the same client and the logs lose
+// the real address.
+//
+// `1` = trust exactly one proxy hop. The proxy overwrites `X-Forwarded-For`
+// with `<client ip>` appended last, so the right-most entry is the real
+// client and a spoofed header cannot win.
+app.set('trust proxy', 1);
+
 // ─── Body parsing ────────────────────────────────────────────────────────────
 // The global limit is generous enough for the largest workspace file
 // (200 KB); the compile route enforces its own stricter 50 KB source limit.

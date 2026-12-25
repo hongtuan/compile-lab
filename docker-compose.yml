@@ -90,6 +90,16 @@ services:
     volumes:
       - "${WORKSPACE_HOST_DIR:-./workspace}:/app/workspace"
 
+    # ── Core dumps ──────────────────────────────────────────────────────────
+    # The user's program runs with the directory of its own source file as the
+    # working directory (file mode), so a segfaulting program would make the
+    # kernel write `core.<pid>` straight into the user's workspace. Forbid
+    # core dumps for the whole container process tree instead.
+    ulimits:
+      core:
+        soft: 0
+        hard: 0
+
     # ── Environment ────────────────────────────────────────────────────────
     environment:
       NODE_ENV   : production

@@ -288,6 +288,20 @@ describe('workspace — move and rename', () => {
   test('throws 404 when the source does not exist', async () => {
     await expect(ws.moveEntry('nope.txt', 'other.txt')).rejects.toThrow(/not found/i);
   });
+
+  // A file name with Chinese characters used to be reported as "renamed
+  // into core.<pid>" — that was actually the user's own program dumping
+  // core into the workspace, but the rename path itself has to carry
+  // non-ASCII names without mangling them.
+  test('renames a file whose name contains Chinese characters', async () => {
+    writeRel('素数排序.c', 'int main(){return 0;}');
+    const result = await ws.moveEntry('素数排序.c', '16进制转换10进制.c');
+
+    expect(result.path).toBe('16进制转换10进制.c');
+    expect(fs.existsSync(path.join(testRoot, '素数排序.c'))).toBe(false);
+    expect(fs.readFileSync(path.join(testRoot, '16进制转换10进制.c'), 'utf8'))
+      .toBe('int main(){return 0;}');
+  });
 });
 
 // ═════════════════════════════════════════════════════════════════════════════
