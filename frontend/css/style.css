@@ -680,6 +680,14 @@ html, body {
 }
 .modal__hint:empty { display: none; }
 
+.modal__message {
+  font-size   : .85rem;
+  color       : var(--text-primary);
+  white-space : pre-wrap;
+  word-break  : break-word;
+}
+.modal__message:empty { display: none; }
+
 .modal__actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
 
 .modal__btn {
@@ -698,6 +706,11 @@ html, body {
   color     : #fff;
 }
 .modal__btn--primary:hover { background: var(--accent-hover); }
+.modal__btn--danger {
+  border-color: #e5534b;
+  color     : #e5534b;
+}
+.modal__btn--danger:hover { background: #e5534b; color: #fff; }
 
 /* ═══════════════════════════════════════════════════════════════
    CONTEXT MENU

@@ -175,8 +175,12 @@
             Save
           </button>
           <button id="btn-copy-code" class="panel__header-btn"
-                  title="Copy source code" aria-label="Copy code">
+                  title="Copy the whole file to the clipboard" aria-label="Copy code">
             Copy
+          </button>
+          <button id="btn-paste-code" class="panel__header-btn"
+                  title="Paste the clipboard content at the cursor" aria-label="Paste code">
+            Paste
           </button>
         </div>
       </div>
@@ -280,6 +284,21 @@
 
   <!-- Context menu for file-tree entries -->
   <div class="ctx" id="ws-context-menu" hidden></div>
+
+  <!-- ═══════════════════════════════════════════════════════════════
+       MODAL — confirm dialog for unsaved changes
+  ═══════════════════════════════════════════════════════════════════ -->
+  <div class="modal-backdrop" id="ws-confirm" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="ws-confirm-title">
+      <div class="modal__title" id="ws-confirm-title"></div>
+      <div class="modal__message" id="ws-confirm-message"></div>
+      <div class="modal__actions">
+        <button id="ws-confirm-cancel" class="modal__btn">Cancel</button>
+        <button id="ws-confirm-discard" class="modal__btn modal__btn--danger">Don't Save</button>
+        <button id="ws-confirm-save" class="modal__btn modal__btn--primary">Save</button>
+      </div>
+    </div>
+  </div>
 
 </body>
 </html>

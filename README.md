@@ -16,6 +16,8 @@
 - **File tree** — browse, create, rename/move, delete, download and upload files without leaving the browser
 - **Multi-file projects** — a saved file is compiled *in place*, so it can import / include the files next to it
 - **Multi-tab editing** — every open file gets its own editor tab with an unsaved-changes marker
+- **Unsaved-changes guard** — closing a tab (or the page) with unsaved edits asks to save, discard or cancel first
+- **Clipboard buttons** — `Copy` puts the whole file on the clipboard, `Paste` drops the clipboard at the cursor (both degrade gracefully when the browser forbids clipboard access, e.g. on plain HTTP)
 - **stdin Support** — pipe custom input to your programs
 - **Split-panel UI** — resizable editor and output panels
 - **Dark / Light theme** — toggle between themes

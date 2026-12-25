@@ -8,6 +8,9 @@
  *   - File mode: open a file saved in the workspace, edit it, save it back.
  *   - Draft mode: the classic "type code in the editor and hit Run" flow,
  *     which still runs in a throw-away temp directory.
+ *   - Unsaved-changes guard: closing a dirty tab (or the page) asks first.
+ *   - Clipboard: Copy (whole file) and Paste (at the cursor), both with a
+ *     fallback for browsers that expose no Clipboard API (plain HTTP).
  *   - Language selector: switches Monaco mode, boilerplate, filename, footer.
  *   - Example selector: language-filtered snippets.
  *   - Render stdout / stderr results with stage badges.
@@ -288,6 +291,7 @@ const $btnRun      = document.getElementById('btn-run');
 const $btnTheme    = document.getElementById('btn-theme');
 const $btnClear    = document.getElementById('btn-clear-output');
 const $btnCopy     = document.getElementById('btn-copy-code');
+const $btnPaste    = document.getElementById('btn-paste-code');
 const $btnSave     = document.getElementById('btn-save-code');
 const $btnStdin    = document.getElementById('btn-toggle-stdin');
 const $exampleSel  = document.getElementById('example-select');
@@ -499,7 +503,7 @@ function renderTabs() {
     close.className = 'tab__close';
     close.textContent = '×';
     close.title = 'Close';
-    close.addEventListener('click', (e) => { e.stopPropagation(); closeTab(tab); });
+    close.addEventListener('click', (e) => { e.stopPropagation(); requestCloseTab(tab); });
 
     el.appendChild(name);
     el.appendChild(dot);
@@ -619,21 +623,7 @@ async function saveActive() {
   const tab = activeTab;
   if (!tab || !monacoEditor) return false;
 
-  if (tab.path) return saveTab(tab, tab.path);
-
-  // Save as — ask for a path relative to the workspace root.
-  const dir      = Workspace.selectedDirectory();
-  const suggested = `${dir ? `${dir}/` : ''}${LANG_CONFIG[tab.language].filename}`;
-
-  const target = await Workspace.prompt({
-    title  : 'Save file as',
-    value  : suggested,
-    hint   : 'Path relative to the workspace root, e.g. src/Main.java',
-    okText : 'Save',
-  });
-  if (!target) return false;
-
-  return saveTab(tab, target);
+  return saveTabWithPrompt(tab);
 }
 
 /**
@@ -672,6 +662,114 @@ async function saveTab(tab, target) {
     renderOutput({ success: false, error: err.message, stage: 'server' });
     return false;
   }
+}
+
+// ─── Unsaved-changes guard ───────────────────────────────────────────────────
+
+/**
+ * Show the confirm dialog and resolve with the user's choice.
+ *
+ * @param {string} title
+ * @param {string} message
+ * @returns {Promise<'save'|'discard'|'cancel'>}
+ */
+function confirmModal(title, message) {
+  const backdrop = document.getElementById('ws-confirm');
+  const titleEl  = document.getElementById('ws-confirm-title');
+  const msgEl    = document.getElementById('ws-confirm-message');
+  const saveBtn  = document.getElementById('ws-confirm-save');
+  const discard  = document.getElementById('ws-confirm-discard');
+  const cancelBtn= document.getElementById('ws-confirm-cancel');
+
+  if (!backdrop) return Promise.resolve('cancel');
+
+  titleEl.textContent = title || '';
+  msgEl.textContent   = message || '';
+
+  return new Promise((resolve) => {
+    let settled = false;
+
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      backdrop.hidden = true;
+      saveBtn.removeEventListener('click', onSave);
+      discard.removeEventListener('click', onDiscard);
+      cancelBtn.removeEventListener('click', onCancel);
+      backdrop.removeEventListener('click', onBackdrop);
+      document.removeEventListener('keydown', onKeydown, true);
+      resolve(value);
+    };
+
+    const onSave    = () => finish('save');
+    const onDiscard = () => finish('discard');
+    const onCancel  = () => finish('cancel');
+    const onBackdrop = (e) => { if (e.target === backdrop) onCancel(); };
+    const onKeydown = (e) => {
+      if (e.key === 'Escape') { e.preventDefault(); onCancel(); }
+      else if (e.key === 'Enter') { e.preventDefault(); onSave(); }
+    };
+
+    saveBtn.addEventListener('click', onSave);
+    discard.addEventListener('click', onDiscard);
+    cancelBtn.addEventListener('click', onCancel);
+    backdrop.addEventListener('click', onBackdrop);
+    document.addEventListener('keydown', onKeydown, true);
+
+    backdrop.hidden = false;
+    saveBtn.focus();
+  });
+}
+
+/**
+ * Save a tab, asking for a path first when it has never been written.
+ *
+ * @param {Object} tab
+ * @returns {Promise<boolean>} whether the content was saved
+ */
+async function saveTabWithPrompt(tab) {
+  if (!tab) return false;
+  if (tab.path) return saveTab(tab, tab.path);
+
+  const dir       = Workspace.selectedDirectory();
+  const suggested = `${dir ? `${dir}/` : ''}${LANG_CONFIG[tab.language].filename}`;
+
+  const target = await Workspace.prompt({
+    title  : 'Save file as',
+    value  : suggested,
+    hint   : 'Path relative to the workspace root, e.g. src/Main.java',
+    okText : 'Save',
+  });
+  if (!target) return false;
+
+  return saveTab(tab, target);
+}
+
+/**
+ * Close a tab — asking to save first when its buffer has unsaved changes.
+ *
+ * @param {Object} tab
+ * @returns {Promise<void>}
+ */
+async function requestCloseTab(tab) {
+  if (!tab) return;
+
+  if (tab.dirty) {
+    const choice = await confirmModal(
+      'Unsaved changes',
+      `"${tab.name}" has unsaved changes. Save them before closing?`
+    );
+
+    if (choice === 'cancel') return;
+
+    if (choice === 'save') {
+      const saved = await saveTabWithPrompt(tab);
+      // Saving was cancelled or failed → keep the tab open.
+      if (!saved) return;
+    }
+  }
+
+  closeTab(tab);
 }
 
 // ─── Run code ─────────────────────────────────────────────────────────────────
@@ -832,6 +930,112 @@ function updateFooterStatus(success, stage) {
   }
 }
 
+// ─── Clipboard ────────────────────────────────────────────────────────────────
+// The async Clipboard API only exists in a *secure context* (HTTPS or
+// localhost). When the app is served over plain HTTP — e.g. an IP address on
+// the LAN — `navigator.clipboard` is undefined and every copy silently does
+// nothing. Both helpers therefore fall back to the legacy
+// `document.execCommand()` route, which works in those contexts.
+
+/**
+ * Copy text to the system clipboard.
+ *
+ * @param {string} text
+ * @returns {Promise<boolean>} whether the text made it into the clipboard
+ */
+async function copyToClipboard(text) {
+  if (navigator.clipboard && window.isSecureContext) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch (_) {
+      /* Permission denied — fall through to the legacy route. */
+    }
+  }
+
+  // Legacy fallback: a hidden textarea + execCommand('copy').
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.position = 'fixed';
+  ta.style.top      = '-1000px';
+  ta.style.opacity  = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  ta.setSelectionRange(0, ta.value.length);
+
+  let ok = false;
+  try {
+    ok = document.execCommand('copy');
+  } catch (_) {
+    ok = false;
+  }
+  ta.remove();
+  return ok;
+}
+
+/**
+ * Read text from the system clipboard.
+ *
+ * @returns {Promise<string|null>} the clipboard text ('' when the clipboard
+ *          is empty), or null when the clipboard cannot be read at all
+ */
+async function readClipboardText() {
+  if (navigator.clipboard && window.isSecureContext) {
+    try {
+      return await navigator.clipboard.readText();
+    } catch (_) {
+      /* Permission denied — fall through to the legacy route. */
+    }
+  }
+
+  // Legacy fallback: a focused hidden textarea + execCommand('paste').
+  // This only works in a browser that allows the paste command on an
+  // editable element and when the call comes from a user gesture.
+  const ta = document.createElement('textarea');
+  ta.style.position = 'fixed';
+  ta.style.top      = '-1000px';
+  ta.style.opacity  = '0';
+  document.body.appendChild(ta);
+  ta.focus();
+
+  let text = null;
+  try {
+    if (document.execCommand('paste')) text = ta.value;
+  } catch (_) {
+    text = null;
+  }
+  ta.remove();
+  return text;
+}
+
+/** The full text of the active tab (or of whatever the editor holds). */
+function currentSource() {
+  if (activeTab && activeTab.model) return activeTab.model.getValue();
+  return monacoEditor ? monacoEditor.getValue() : '';
+}
+
+/** Insert text at the current cursor position of the active editor. */
+function insertAtCursor(text) {
+  if (!monacoEditor) return;
+  const selection = monacoEditor.getSelection() || new monaco.Range(1, 1, 1, 1);
+  monacoEditor.executeEdits('paste', [{
+    range          : selection,
+    text           : text,
+    forceMoveMarkers: true,
+  }]);
+  monacoEditor.focus();
+}
+
+/** Select the whole buffer of the active editor. */
+function selectAllInEditor() {
+  if (!monacoEditor) return;
+  const model = monacoEditor.getModel();
+  if (!model) return;
+  monacoEditor.setSelection(model.getFullModelRange());
+  monacoEditor.focus();
+}
+
 // ─── Event listeners ──────────────────────────────────────────────────────────
 $langSel.addEventListener('change', () => switchLanguage($langSel.value));
 
@@ -851,12 +1055,41 @@ $btnSave.addEventListener('click', () => saveActive());
 
 $btnCopy.addEventListener('click', async () => {
   if (!monacoEditor) return;
-  try {
-    await navigator.clipboard.writeText(monacoEditor.getValue());
-    const orig = $btnCopy.textContent;
-    $btnCopy.textContent = 'Copied!';
-    setTimeout(() => ($btnCopy.textContent = orig), 1500);
-  } catch (_) {}
+
+  const source = currentSource();
+  const ok = await copyToClipboard(source);
+
+  const orig = $btnCopy.textContent;
+  $btnCopy.textContent = ok ? 'Copied!' : 'Copy failed';
+  setTimeout(() => { $btnCopy.textContent = orig; }, 1500);
+
+  if (ok) {
+    setFooterMessage(`Copied ${source.length} characters to the clipboard`);
+    return;
+  }
+
+  // The browser refuses every programmatic copy — select the whole buffer so
+  // the user can still copy it with the native Ctrl+C.
+  selectAllInEditor();
+  setFooterMessage('This page may not write the clipboard — the code is selected, press Ctrl+C');
+});
+
+$btnPaste.addEventListener('click', async () => {
+  if (!monacoEditor) return;
+
+  const text = await readClipboardText();
+
+  if (text === null) {
+    setFooterMessage('This page may not read the clipboard — click in the editor and press Ctrl+V');
+    return;
+  }
+  if (!text) {
+    setFooterMessage('The clipboard is empty');
+    return;
+  }
+
+  insertAtCursor(text);
+  setFooterMessage(`Pasted ${text.length} characters at the cursor`);
 });
 
 $btnStdin.addEventListener('click', () => {
@@ -870,6 +1103,14 @@ $btnStdin.addEventListener('click', () => {
 // Keep aria-checked in sync with the native checkbox for accessibility
 $strictToggle.addEventListener('change', () => {
   $strictToggle.setAttribute('aria-checked', String($strictToggle.checked));
+});
+
+// Warn before the page goes away with unsaved changes in any tab.
+window.addEventListener('beforeunload', (e) => {
+  const hasUnsaved = Array.from(tabs.values()).some((t) => t.dirty);
+  if (!hasUnsaved) return;
+  e.preventDefault();
+  e.returnValue = '';
 });
 
 $exampleSel.addEventListener('change', () => {
