@@ -111,6 +111,17 @@ The saved programs live in `./workspace` on the host, which is mounted into
 the container at `/app/workspace`. Your code therefore survives container
 rebuilds — back it up like any other source tree (it is not tracked by git).
 
+> **One manual step.** The container runs as your host user (uid `1000`) so the
+> saved files stay yours. Docker creates a missing bind-mount folder as
+> `root`, which the app then cannot write to — so create it yourself first:
+>
+> ```bash
+> mkdir -p workspace && sudo chown -R "$(id -u):$(id -g)" workspace
+> ```
+>
+> Deploying under a different account? Override `DEPLOY_UID` / `DEPLOY_GID`
+> (see `deploy/<host>/.env.example`).
+
 ### Stop
 
 ```bash

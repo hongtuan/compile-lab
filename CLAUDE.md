@@ -46,6 +46,7 @@ frontend/         静态页，无构建
   css/style.css     样式 + 主题
 workspace/        持久化工作区（本地开发用；容器里是挂载卷）
 Dockerfile / docker-compose.yml   容器化（镜像 ghcr.io/rynocode/compile-lab）
+deploy/lh226/     lh226 服务器的部署脚本 + 文档 + .env 模板
 .github/workflows/  unit-tests / integration-tests / security-scan / docker-publish
 ```
 
@@ -83,6 +84,32 @@ Dockerfile / docker-compose.yml   容器化（镜像 ghcr.io/rynocode/compile-la
 
 ⚠️ 六语言共用一条管线（`runPipeline`），改 `compiler.js` 会波及全部语言 ⇒
 改完必须跑 `npm run test:unit`。文件模式**不走缓存**（同目录其它文件变了输出也会变）。
+
+## 部署（compose + deploy/lh226/）
+
+`docker-compose.yml` 是**唯一**的 compose 定义，宿主差异全走环境变量插值：
+
+| 变量 | 默认 | 含义 |
+|---|---|---|
+| `DEPLOY_UID` / `DEPLOY_GID` | `1000` / `1000` | **容器进程身份** = 宿主部署用户 |
+| `IMAGE_TAG` | `compile-lab:latest` | 运行的镜像标签（换标签=换版本，便于回滚） |
+| `BUILD_CONTEXT` | `.` | 构建上下文（服务器上是 `./src`） |
+| `WORKSPACE_HOST_DIR` | `./workspace` | 宿主侧工作区目录 |
+
+⚠️ **`user:` 这一行不能删**。容器与宿主只在「工作区目录」这一个点相遇；
+镜像内部的 `appuser` 是 1001（上游惯例，与宿主无关），若容器还用 1001 而宿主目录
+属 1000 ⇒ **appuser 写不进去**（Permission denied）。让进程用宿主 uid 就没这问题，
+且用户保存的文件天然属宿主用户。Docker 自动创建缺失的挂载目录时属主是 root ⇒
+首次部署要 `mkdir -p workspace && sudo chown -R "$(id -u):$(id -g)" workspace`。
+
+`deploy/lh226/` 里是 lh226 的部署资产：
+- `deploy.sh` —— 构建 / 切换 / `--status` / `--rollback`；**构建期间旧容器继续服务（零停机）**
+- `DEPLOY.md` —— 部署说明（布局、uid 由来、更新步骤、回滚、验证边界）
+- `.env.example` —— 本机实际值的模板（`.env` **不入库**，见 `.gitignore`）
+
+⚠️ 服务器**拉不到 Gitee 源码**（仓库需鉴权）⇒ 源码由开发机 `tar+scp` 传过去。
+⚠️ 改服务名会让旧容器变 orphan 并与新容器抢 `container_name` ⇒ `deploy.sh`
+已加前置冲突清理，别手工 `docker compose up` 绕过它。
 
 ## 本机现状与环境
 

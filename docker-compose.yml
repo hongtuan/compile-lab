@@ -1,10 +1,23 @@
 # ─────────────────────────────────────────────────────────────────────────────
 # Multi-language Online Compiler — Docker Compose
 #
-# Supported languages: Java 17 · Python 3 · C (gcc) · C++ (g++) · JavaScript · TypeScript (tsc)
+# Supported languages: Java 17 · Python 3 · C (gcc) · C++ (G++) · JavaScript · TypeScript (tsc)
+#
+# This file is the single source of truth for running the app with Compose —
+# locally, on a server, anywhere. Host-specific values come from the
+# environment (see `deploy/<host>/.env.example`); every one of them has a
+# working default, so `docker compose up` works with no setup at all.
+#
+#   DEPLOY_UID / DEPLOY_GID  container process identity (default: 1000:1000)
+#   IMAGE_TAG                image tag to run (default: compile-lab:latest)
+#   BUILD_CONTEXT            build context (default: the directory of this file)
+#   WORKSPACE_HOST_DIR       host folder holding the saved programs
+#                            (default: ./workspace)
 #
 # Security posture:
-#   • Non-root user (appuser:1001) enforced in the Dockerfile
+#   • Container runs as the host deployment user (default uid 1000) so the
+#     bind-mounted workspace is writable without a chown; the image's internal
+#     appuser (uid 1001) is not used for the process
 #   • no-new-privileges: prevents sudo / setuid escalation
 #   • Capability drop: removes all Linux capabilities
 #   • tmpfs for /tmp: all temp source/binary files live in RAM only
@@ -52,10 +65,19 @@ services:
 
   code-compiler:
     build:
-      context: .
+      context: "${BUILD_CONTEXT:-.}"
       dockerfile: Dockerfile
-    image: compile-lab:latest
+    image: "${IMAGE_TAG:-compile-lab:latest}"
     container_name: code-compiler
+
+    # ── Process identity ────────────────────────────────────────────────────
+    # Run as the host deployment user instead of the image's internal
+    # appuser (uid 1001). The container and the host only meet at the
+    # bind-mounted workspace, so matching the uid there means the saved files
+    # belong to the deployment user and stay editable from the host — no
+    # chown, no sudo. Override with DEPLOY_UID / DEPLOY_GID when deploying
+    # under a different account.
+    user: "${DEPLOY_UID:-1000}:${DEPLOY_GID:-1000}"
 
     # ── Ports ──────────────────────────────────────────────────────────────
     ports:
@@ -66,7 +88,7 @@ services:
     # host folder keeps the code across container rebuilds. The volume stays
     # writable even though the root filesystem is read-only.
     volumes:
-      - ./workspace:/app/workspace
+      - "${WORKSPACE_HOST_DIR:-./workspace}:/app/workspace"
 
     # ── Environment ────────────────────────────────────────────────────────
     environment:
@@ -74,6 +96,15 @@ services:
       PORT       : "3000"
       CORS_ORIGIN: "*"
       WORKSPACE_DIR: "/app/workspace"
+      TZ         : "${TZ:-Asia/Shanghai}"
+      # The process uid usually has no /etc/passwd entry in the image, so
+      # Docker falls back to HOME=/ — which is read-only. Point it at the
+      # tmpfs so tools that expect a writable home do not fail.
+      HOME       : "/tmp"
+
+    # ── Restart policy ─────────────────────────────────────────────────────
+    # Bring the service back after a host reboot or crash.
+    restart: unless-stopped
 
     # ── Resource limits ────────────────────────────────────────────────────
     deploy:

@@ -7,6 +7,10 @@ node_modules/
 .env.*
 !.env.example
 
+# Deployment env files (host-specific values; templates are tracked)
+deploy/*/.env
+deploy/*/.env.local
+
 # Logs
 logs/
 *.log
